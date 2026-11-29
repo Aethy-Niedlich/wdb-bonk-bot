@@ -11,8 +11,30 @@ ACTION_TABLE = [h | v | m for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN) for m
 OBS_SIZE = 30
 HALF_W, WIDTH = 365.0, 730.0
 BALL_MAX_V = 600.0
+BALL_R = 12.5
+PLAYER_R = 12.0
+FLOOR_Y = 475.0
+CEIL_Y = 5.0
+NET_Y0 = 324.5
+NET_LEFT_X = 22.5
+NET_RIGHT_X = 707.5
+
+GROUND_VMAX = 120.0
+ACCEL_DV = 4.80     # px/s per 30Hz tick (144 px/s^2)
+GRAV_FREE = 8.04    # px/s per tick freefall
+GRAV_UP = 3.24      # px/s per tick while holding UP
+
+# Exact measured WdbEngine jump profiles:
+# (name, vy0, boost_ticks, hold_up_ticks, min_stamina, init_bits)
+JUMP_MODES = (
+    ("up10",  -120.0, 0, 10,   0.0, UP),
+    ("low_g", -135.0, 2,  2, 510.0, UP | GRAPPLE),
+    ("high_g",-145.0, 2, 24, 510.0, UP | GRAPPLE),
+)
+
 _TAPE_FILE = Path(__file__).resolve().parent.parent / "data" / "kickoff_tapes.json"
-KICKOFF_TAPES = json.loads(_TAPE_FILE.read_text(encoding="utf-8"))["tapes"] if _TAPE_FILE.exists() else []
+ALL_TAPES = json.loads(_TAPE_FILE.read_text(encoding="utf-8"))["tapes"] if _TAPE_FILE.exists() else []
+SIM_TAPES = [t for t in ALL_TAPES if t.get("simVerified", True)]
 
 
 def mirror_bits(bits: int) -> int:
@@ -75,62 +97,546 @@ class NumpyOppPolicy:
         return int(np.random.choice(len(probs), p=probs))
 
 
-def scripted_opponent(state: dict, opp_id: int) -> int:
-    o = state["discs"].get(str(opp_id))
-    if not o or not o.get("alive", True):
-        return 0
-    b = state["ball"]
-    is_blue = o.get("team") == TEAM_BLUE
-    atk_dir = RIGHT if is_blue else LEFT
-    def_dir = LEFT if is_blue else RIGHT
-    home_x = 210.0 if is_blue else 520.0
+def _expected_ball_at(traj: list, frame_i: int) -> tuple[float, float] | None:
+    if not traj:
+        return None
+    for idx, row in enumerate(traj):
+        if row[0] >= frame_i:
+            if idx == 0 or row[0] == frame_i:
+                return row[5], row[6]
+            prev = traj[idx - 1]
+            span = max(1, row[0] - prev[0])
+            a = (frame_i - prev[0]) / span
+            return prev[5] + a * (row[5] - prev[5]), prev[6] + a * (row[6] - prev[6])
+    return traj[-1][5], traj[-1][6]
 
-    ox, oy = o["x"], o["y"]
-    bx, by = b["x"], b["y"]
-    dist = math.hypot(bx - ox, by - oy)
 
-    if dist < 60:
-        bits = RIGHT if ox > bx else LEFT
-        if o.get("onFloor", True) and by > oy - 15:
-            bits |= UP
+def _in_net(x: float, y: float, whose: str) -> bool:
+    if y < NET_Y0 - BALL_R * 0.5 or y > FLOOR_Y:
+        return False
+    if whose == "ours":
+        return x <= NET_LEFT_X + BALL_R
+    return x >= NET_RIGHT_X - BALL_R
+
+
+def _sim_flight(bx: float, by: float, bvx: float, bvy: float, horizon_s: float = 1.6, dt: float = 1.0 / 30.0) -> list[tuple[float, float, float, float, float]]:
+    path = [(0.0, bx, by, bvx, bvy)]
+    x, y, vx, vy = bx, by, bvx, bvy
+    n = max(1, int(round(horizon_s / dt)))
+    e = 0.85
+    for i in range(1, n + 1):
+        t = i * dt
+        vy += 240.0 * dt
+        x += vx * dt
+        y += vy * dt
+        if y > FLOOR_Y - BALL_R:
+            y = FLOOR_Y - BALL_R
+            if vy > 0:
+                vy = -vy * e
+                vx *= 0.985
+        elif y < CEIL_Y + BALL_R:
+            y = CEIL_Y + BALL_R
+            if vy < 0:
+                vy = -vy * e
+        if y < NET_Y0:
+            if x < NET_LEFT_X + BALL_R:
+                x = NET_LEFT_X + BALL_R
+                if vx < 0:
+                    vx = -vx * e
+            elif x > NET_RIGHT_X - BALL_R:
+                x = NET_RIGHT_X - BALL_R
+                if vx > 0:
+                    vx = -vx * e
+        path.append((t, x, y, vx, vy))
+        if _in_net(x, y, "ours") or _in_net(x, y, "theirs"):
+            break
+    return path
+
+
+def _brake_dir(vx: float) -> int:
+    if vx > 4.0:
+        return LEFT
+    if vx < -4.0:
+        return RIGHT
+    return 0
+
+
+class RuleBoss:
+    """RuleBoss v8: exact WdbEngine tick simulation, perpendicular hover-above catches, active fast clears."""
+
+    def __init__(self, enable_playbook: bool = False):
+        self.enable_playbook = enable_playbook
+        self.hold_ticks = 0
+        self.grab_start_dist = 0.0
+        self.no_regrab_until = -1
+        self.own_throw_until = -1
+        self.jump: dict | None = None
+        self.jump_t = 0
+        self.last_jump_end = -99
+
+    def reset(self) -> None:
+        self.hold_ticks = 0
+        self.grab_start_dist = 0.0
+        self.no_regrab_until = -1
+        self.own_throw_until = -1
+        self.jump = None
+        self.jump_t = 0
+        self.last_jump_end = -99
+
+    def _ball_nearest(self, ox: float, oy: float, bx: float, by: float) -> bool:
+        dist = math.hypot(bx - ox, by - oy)
+        ball_d = dist - BALL_R
+        if ball_d > 112.0 or dist < 32.0:
+            return False
+        other_d = min(
+            max(0.0, 462.5 - oy),
+            max(0.0, (365.0 - PLAYER_R) - ox),
+            max(0.0, ox - 12.0),
+            max(0.0, oy - (CEIL_Y + PLAYER_R)),
+        )
+        return ball_d <= other_d - 5.0
+
+    def _safe_perpendicular_grab(self, ox: float, oy: float, ovx: float, ovy: float, flight: list, t0_idx: int, still: bool) -> bool:
+        """Check whether grabbing at flight[t0_idx] stays safe (not head-on bullet!)."""
+        _, bx0, by0, bvx0, bvy0 = flight[min(t0_idx, len(flight) - 1)]
+        dist0 = math.hypot(bx0 - ox, by0 - oy)
+        if still:
+            return dist0 >= 32.0
+        rad_v = ((bx0 - ox) * (bvx0 - ovx) + (by0 - oy) * (bvy0 - ovy)) / max(1.0, dist0)
+        # Never grab a fast bullet coming straight toward our center!
+        if rad_v < -165.0 and dist0 < 78.0:
+            return False
+        if dist0 < 42.0 and rad_v < -60.0:
+            return False
+
+        # Simulate free ball + player for 10 ticks to ensure no immediate collision before rope tensions
+        in_air = oy < 462.5 - 8.0
+        mx, my, vx, vy = ox, oy, ovx, ovy
+        dt = 1.0 / 30.0
+        end = min(len(flight), t0_idx + 12)
+        for i in range(t0_idx + 1, end):
+            _, bx, by, _, _ = flight[i]
+            if in_air:
+                vy += GRAV_FREE
+                my = min(463.0, my + vy * dt)
+                if my >= 462.5:
+                    vy = 0.0
+                    in_air = False
+            mx = max(12.0, min(353.0, mx + vx * dt))
+            # Rope caps distance at dist0 (pulls inward only if exceeding dist0, does NOT push outward)
+            gap = math.hypot(bx - mx, by - my) - (PLAYER_R + BALL_R)
+            if gap < 6.5:
+                return False
+        return True
+
+    def _sim_motion(self, ox: float, oy: float, ovx: float, ovy: float, flight: list, h: int, hold_ticks: int, jump_spec: tuple | None = None) -> tuple[float, float, float]:
+        """Exact 30Hz WdbEngine step simulator: returns (min_clearance, end_x, end_y)."""
+        on_floor = oy >= 462.5 - 8.0
+        vx, vy, mx, my = ovx, ovy, ox, oy
+        if jump_spec is not None and on_floor:
+            vy = jump_spec[1]
+            on_floor = False
+        dt = 1.0 / 30.0
+        touch = PLAYER_R + BALL_R
+        min_c = math.hypot(flight[0][1] - mx, flight[0][2] - my) - touch
+        limit = min(len(flight), 26)
+        hut = jump_spec[3] if jump_spec else 0
+        for i in range(1, limit):
+            _, bx, by, _, _ = flight[i]
+            if i <= hold_ticks and h != 0:
+                vx += h * ACCEL_DV
+            elif h == 0:
+                if vx > 0: vx = max(0.0, vx - ACCEL_DV)
+                elif vx < 0: vx = min(0.0, vx + ACCEL_DV)
+            if on_floor:
+                vx = max(-GROUND_VMAX, min(GROUND_VMAX, vx))
+            mx = max(12.0, min(353.0, mx + vx * dt))
+            if not on_floor:
+                vy += GRAV_UP if (jump_spec and i <= hut) else GRAV_FREE
+                my = my + vy * dt
+                if my >= 462.5:
+                    my, vy, on_floor = 463.0, 0.0, True
+                elif my < 17.0:
+                    my, vy = 17.0, abs(vy) * 0.5
+            c = math.hypot(bx - mx, by - my) - touch
+            if c < min_c:
+                min_c = c
+        return min_c, mx, my
+
+    def _plan_intercept_jump(self, ox: float, oy: float, ovx: float, flight: list, stamina: float, deadline: float, still: bool) -> dict | None:
+        """Simulate exact jump trajectories to find earliest safe HOVER-ABOVE or perpendicular catch!"""
+        kill_m = 4.0 if still else 9.0
+        touch = PLAYER_R + BALL_R
+        dt = 1.0 / 30.0
+        best = None
+        for idx_j, (jname, vy0, bt, hut, min_st, jbits) in enumerate(JUMP_MODES):
+            if stamina < min_st:
+                continue
+            for dir_h in (0, -1, 1):
+                mx, my, vx, vy = ox, oy, ovx, vy0
+                on_floor = False
+                min_c = 1e9
+                found = None
+                limit = min(len(flight), 42)
+                for i in range(1, limit):
+                    t, bx, by, bvx, bvy = flight[i]
+                    if t > deadline:
+                        break
+                    if i > bt and dir_h != 0:
+                        vx += dir_h * ACCEL_DV
+                    mx = max(12.0, min(353.0, mx + vx * dt))
+                    vy += GRAV_UP if i <= hut else GRAV_FREE
+                    my += vy * dt
+                    if my >= 462.5:
+                        my, vy, on_floor = 463.0, 0.0, True
+                        break
+                    dist = math.hypot(bx - mx, by - my)
+                    c = dist - touch
+                    if c < kill_m:
+                        break
+                    if c < min_c:
+                        min_c = c
+                    if i >= bt + 3:
+                        ball_d = dist - BALL_R
+                        other_d = min(max(0.0, 462.5 - my), max(0.0, 353.0 - mx), max(0.0, mx - 12.0))
+                        if ball_d <= 110.0 and dist >= (32.0 if still else 44.0) and ball_d <= other_d - 5.0:
+                            if self._safe_perpendicular_grab(mx, my, vx, vy, flight, i, still):
+                                # Bonus if we're hovering ABOVE the ball (safest WDB save!)
+                                above_bonus = -0.10 if my < by - 35.0 else 0.0
+                                found = (t, above_bonus)
+                                break
+                if found is None:
+                    continue
+                t_catch, above_bonus = found
+                cost = t_catch + idx_j * 0.03 + (0.01 if dir_h != 0 else 0.0) + above_bonus
+                if best is None or cost < best["cost"]:
+                    best = {
+                        "type": jname, "vy0": vy0, "boost_ticks": bt, "hold_up_ticks": hut,
+                        "init_bits": jbits, "dir_h": dir_h, "t": t_catch, "cost": cost,
+                    }
+        return best
+
+    def _air_steer(self, ox: float, oy: float, ovx: float, ovy: float, flight: list, still: bool, hold_up: bool = False) -> int:
+        kill_m = 4.0 if still else 9.0
+        touch = PLAYER_R + BALL_R
+        dt = 1.0 / 30.0
+        limit = min(len(flight), 16)
+        best_h, best_sc = 0, -1e9
+        for h in (0, -1, 1):
+            x, y, vx, vy = ox, oy, ovx, ovy
+            min_c = 1e9
+            sc = None
+            for i in range(1, limit):
+                t, bx, by, _, _ = flight[i]
+                if h != 0:
+                    vx += h * ACCEL_DV
+                vy += GRAV_UP if hold_up else GRAV_FREE
+                x = max(12.0, min(353.0, x + vx * dt))
+                y = min(463.0, y + vy * dt)
+                d = math.hypot(bx - x, by - y)
+                min_c = min(min_c, d - touch)
+                if min_c < kill_m:
+                    break
+                ball_d = d - BALL_R
+                other_d = min(max(0.0, 462.5 - y), max(0.0, 353.0 - x), max(0.0, x - 12.0))
+                if sc is None and ball_d <= 110.0 and d >= 44.0 and ball_d <= other_d - 5.0:
+                    if self._safe_perpendicular_grab(x, y, vx, vy, flight, i, still):
+                        sc = 500.0 - 100.0 * t
+            if min_c < kill_m:
+                continue
+            if sc is None:
+                _, bx_e, by_e, _, _ = flight[limit - 1]
+                # Prefer hovering safely above/behind low ball
+                target_y = max(40.0, by_e - 60.0)
+                sc = -math.hypot(bx_e - x, target_y - y) * 0.5 + min(min_c, 40.0) * 0.4
+            if sc > best_sc:
+                best_sc = sc
+                best_h = h
+        return best_h
+
+    def _release_value(self, bx: float, by: float, bvx: float, bvy: float, me_x: float, me_y: float, me_vx: float, me_vy: float, ex: float, ey: float) -> float:
+        touch = PLAYER_R + BALL_R
+        v = -100.0
+        crossed = False
+        dt = 1.0 / 30.0
+        mx, my, mvx, mvy = me_x, me_y, me_vx, me_vy
+        in_air = my < 462.5 - 8.0
+        for t, qx, qy, qvx, qvy in _sim_flight(bx, by, bvx, bvy, 1.5, dt):
+            if t > 0:
+                if mvx > 0: mvx = max(0.0, mvx - ACCEL_DV)
+                elif mvx < 0: mvx = min(0.0, mvx + ACCEL_DV)
+                mx = max(12.0, min(353.0, mx + mvx * dt))
+                if in_air:
+                    mvy += GRAV_FREE
+                    my = min(463.0, my + mvy * dt)
+                    if my >= 462.5: in_air, mvy = False, 0.0
+            if _in_net(qx, qy, "ours"):
+                return -1000.0
+            if t < 0.9 and math.hypot(qx - mx, qy - my) - touch < 10.0:
+                return -1000.0
+            if _in_net(qx, qy, "theirs"):
+                return max(v, 1000.0 - t * 100.0)
+            if qx > 385.0:
+                if not crossed:
+                    crossed = True
+                    v = max(v, 100.0)
+                if qx > 460.0 and math.hypot(qvx, qvy) > 180.0:
+                    v = max(v, 320.0)
+                sp = math.hypot(qvx, qvy)
+                d_e = math.hypot(qx - ex, qy - ey)
+                if d_e < 65.0:
+                    v = max(v, 320.0 + 500.0 * (1.0 - d_e / 65.0) * (1.0 - min(1.0, t / 0.7)) * min(1.0, sp / 250.0))
+            elif crossed:
+                return v - 200.0
+        return v
+
+    def _plan_release(self, ox: float, oy: float, ovx: float, ovy: float, bx: float, by: float, bvx: float, bvy: float, ex: float, ey: float) -> tuple[float, float]:
+        rx, ry = bx - ox, by - oy
+        r = math.hypot(rx, ry) or 1.0
+        w = (rx * (bvy - ovy) - ry * (bvx - ovx)) / (r * r)
+        th0 = math.atan2(ry, rx)
+        now_v = self._release_value(bx, by, bvx, bvy, ox, oy, ovx, ovy, ex, ey)
+        best_v = now_v
+        for t in (0.06, 0.12, 0.20, 0.30, 0.42, 0.55):
+            th = th0 + w * t
+            mx = max(12.0, min(353.0, ox + ovx * t))
+            my = min(463.0, oy + ovy * t + 120.0 * t * t)
+            fbx = mx + r * math.cos(th)
+            fby = my + r * math.sin(th)
+            fbvx = ovx - math.sin(th) * w * r
+            fbvy = ovy + math.cos(th) * w * r
+            v = self._release_value(fbx, fby, fbvx, fbvy, mx, my, ovx, ovy, ex, ey) - 160.0 * t
+            if v > best_v:
+                best_v = v
+        return now_v, best_v
+
+    def _safety_layer(self, ox: float, oy: float, ovx: float, ovy: float, flight: list, bits: int, stamina: float, still: bool, step_num: int) -> int:
+        on_floor = oy >= 462.5 - 8.0
+        h = (1 if (bits & RIGHT) else 0) - (1 if (bits & LEFT) else 0)
+        kill_m = 4.0 if still else 10.0
+        planned, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, h, hold_ticks=4)
+        if planned >= kill_m and not (ox < 57.0 and h < 0):
+            return bits
+
+        _, bx0, _, _, _ = flight[0]
+        away = -1 if bx0 > ox else 1
+        cands = []
+        seen = set()
+        for hh in (0, away, -away):
+            if hh in seen:
+                continue
+            seen.add(hh)
+            c, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, hh, hold_ticks=26)
+            if hh < 0 and ox < 60.0 and bx0 > ox:
+                c -= 22.0
+            cands.append((c, hh))
+        best_c, best_h = max(cands, key=lambda x: x[0])
+
+        # Try jumping cleanly OVER an incoming ground/low ball!
+        if on_floor and best_c < kill_m + 10.0 and step_num - self.last_jump_end > 8:
+            best_j = None
+            for spec in JUMP_MODES[:2]:  # up10 or low_g ONLY (quick hops, never ceiling launch!)
+                jname, vy0, bt, hut, min_st, jbits = spec
+                if stamina < min_st:
+                    continue
+                for hh in (0, away, -away):
+                    jc, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, hh, hold_ticks=18, jump_spec=spec)
+                    if jc > best_c + 3.0 and (best_j is None or jc > best_j[0]):
+                        best_j = (jc, spec, hh)
+            if best_j is not None:
+                jc, (jname, vy0, bt, hut, min_st, jbits), hh = best_j
+                self.jump = {"type": jname, "vy0": vy0, "boost_ticks": bt, "hold_up_ticks": hut, "init_bits": jbits, "dir_h": hh, "grab": True}
+                self.jump_t = 1
+                return jbits
+
+        if best_c > planned or (ox < 57.0 and h < 0):
+            if best_h == 0:
+                return _brake_dir(ovx)
+            return LEFT if best_h < 0 else RIGHT
         return bits
 
-    if o.get("holdingBall"):
-        canon_vx = b["xv"] if is_blue else -b["xv"]
-        if canon_vx > 150:
-            return atk_dir
-        return (def_dir | UP | GRAPPLE) if by > oy - 20 else (atk_dir | GRAPPLE)
+    def act(self, state: dict, opp_id: int, self_id: int, step_num: int) -> int:
+        o = state["discs"].get(str(opp_id))
+        if not o or not o.get("alive", True):
+            self.reset()
+            return 0
+        e = state["discs"].get(str(self_id)) or {}
 
-    on_my_side = (bx < HALF_W + 40) if is_blue else (bx > HALF_W - 40)
-    if on_my_side:
-        target_x = (bx - 85.0) if is_blue else (bx + 85.0)
-        target_x = max(55.0, min(675.0, target_x))
-        stop_x = ox + (o["xv"] * abs(o["xv"])) / 320.0
-        bits = RIGHT if target_x > stop_x + 14 else (LEFT if target_x < stop_x - 14 else 0)
-        if 70 <= dist <= 108 and o.get("stamina", 1000) > 650:
-            bits |= GRAPPLE
-        elif dist > 165 and o.get("onFloor", True) and o.get("stamina", 1000) > 750 and (bits in (LEFT, RIGHT)):
-            bits |= UP | GRAPPLE
-        return bits
+        b = state["ball"]
+        is_red = o.get("team") == TEAM_RED
+        cx = (lambda x: WIDTH - x) if is_red else (lambda x: x)
+        cvx = (lambda v: -v) if is_red else (lambda v: v)
 
-    stop_x = ox + (o["xv"] * abs(o["xv"])) / 320.0
-    return RIGHT if home_x > stop_x + 14 else (LEFT if home_x < stop_x - 14 else 0)
+        ox, oy = cx(o["x"]), o["y"]
+        ovx, ovy = cvx(o["xv"]), o["yv"]
+        bx, by = cx(b["x"]), b["y"]
+        bvx, bvy = cvx(b["xv"]), b["yv"]
+        ex = cx(e.get("x", 465.0)) if e.get("alive") else 520.0
+        ey = e.get("y", 463.0) if e.get("alive") else 463.0
+        stamina = o.get("stamina", 1000.0)
+        on_floor = oy >= 462.5 - 8.0
+        holding = o.get("holdingBall", False)
+        dist = math.hypot(bx - ox, by - oy)
+
+        # 1. THROW mode
+        if holding:
+            if self.hold_ticks == 0:
+                self.grab_start_dist = dist
+            self.hold_ticks += 1
+            self.jump = None
+            if dist > 154.0 or (self.hold_ticks > 6 and dist > self.grab_start_dist + 35.0):
+                self.hold_ticks = 0
+                return 0
+
+            def _do_release(move_bits: int = 0) -> int:
+                self.hold_ticks = 0
+                self.no_regrab_until = step_num + 12
+                self.own_throw_until = step_num + 45
+                return mirror_bits(move_bits) if is_red else move_bits
+
+            rad_v = ((bx - ox) * (bvx - ovx) + (by - oy) * (bvy - ovy)) / max(1.0, dist)
+            ball_spd = math.hypot(bvx, bvy)
+            if (dist < 38.0 and rad_v < -25.0) or dist < 30.0:
+                return _do_release(RIGHT if bx < ox else LEFT)
+
+            now_v, best_v = self._plan_release(ox, oy, ovx, ovy, bx, by, bvx, bvy, ex, ey)
+            if self.hold_ticks >= 3 and now_v >= 220.0 and (now_v >= best_v - 40.0 or now_v >= 650.0):
+                return _do_release(0)
+            if self.hold_ticks >= 18 and now_v >= 100.0 and bvx >= 200.0:
+                return _do_release(0)
+            if self.hold_ticks >= 24 and ball_spd < 70.0 and dist >= 46.0 and rad_v > -15.0 and now_v > -900.0:
+                return _do_release(0)
+            if (stamina < 160.0 or self.hold_ticks > 65) and now_v > -900.0:
+                return _do_release(0)
+            if stamina < 100.0 or self.hold_ticks > 85:
+                return _do_release(RIGHT if bx < ox else LEFT)
+
+            if ox < 80.0:
+                bits = RIGHT | UP | GRAPPLE
+            else:
+                dx, dy = bx - ox, by - oy
+                cross = dx * bvy - dy * bvx
+                if ball_spd < 45.0 or abs(cross) < 1e-2:
+                    px, py = (-dy, dx) if bx >= ox else (dy, -dx)
+                    if by > 410.0:
+                        px, py = 1.0, -1.0
+                else:
+                    px, py = (-dy, dx) if cross >= 0 else (dy, -dx)
+                bits = GRAPPLE
+                if not (px < 0 and ox < 85.0):
+                    bits |= LEFT if px < 0 else RIGHT
+                bits |= UP if py < 0 else DOWN
+            return mirror_bits(bits) if is_red else bits
+
+        self.hold_ticks = 0
+        flight = _sim_flight(bx, by, bvx, bvy, 1.6, 1.0 / 30.0)
+        still = (step_num < 90 and math.hypot(bvx, bvy) < 40.0)
+        own_throw_flying = (step_num < self.no_regrab_until) or (step_num < self.own_throw_until and bvx > 55.0)
+        ball_nearest = self._ball_nearest(ox, oy, bx, by)
+        min_d_req = 32.0 if (still or math.hypot(bvx, bvy) <= 120.0) else 44.0
+
+        # 2. Mid-JUMP
+        if self.jump is not None:
+            j = self.jump
+            self.jump_t += 1
+            bt = j["boost_ticks"]
+            hut = j["hold_up_ticks"]
+            bits = 0
+            hold_up = (self.jump_t <= hut)
+            if self.jump_t <= bt:
+                bits = j["init_bits"]
+            else:
+                if hold_up:
+                    bits |= UP
+                if not on_floor:
+                    if j.get("grab", True) and not own_throw_flying and self.jump_t > bt + 2 and ball_nearest and dist >= min_d_req and stamina > 505.0:
+                        if self._safe_perpendicular_grab(ox, oy, ovx, ovy, flight, 0, still):
+                            self.jump = None
+                            self.last_jump_end = step_num
+                            return mirror_bits(GRAPPLE) if is_red else GRAPPLE
+                    h_air = self._air_steer(ox, oy, ovx, ovy, flight, still, hold_up)
+                    if h_air < 0:
+                        bits |= LEFT
+                    elif h_air > 0:
+                        bits |= RIGHT
+            if (on_floor and self.jump_t > bt + 4) or self.jump_t > 60:
+                self.jump = None
+                self.last_jump_end = step_num
+            return mirror_bits(bits) if is_red else bits
+
+        # 3. Airborne perpendicular catch
+        if not on_floor and (bx <= 385.0 or step_num < 75) and ball_nearest and dist >= min_d_req and not own_throw_flying and stamina > 505.0:
+            if self._safe_perpendicular_grab(ox, oy, ovx, ovy, flight, 0, still):
+                return mirror_bits(GRAPPLE) if is_red else GRAPPLE
+
+        # 4. Defense / Goalie intercept planning
+        hit_goal_pt = next(((t, qx, qy) for t, qx, qy, _, _ in flight if _in_net(qx, qy, "ours")), None)
+        threat = (hit_goal_pt is not None) or (bx <= 380.0 and bvx < -40.0)
+        ours = (bx <= 380.0) or (step_num < 50)
+        on_their_rope = (not ours) and (math.hypot(ex - bx, ey - by) < 140.0) and dist > 160.0
+
+        # Active intercept jump if shot incoming or ball on our half
+        if on_floor and not own_throw_flying and not on_their_rope and (ours or threat) and step_num - self.last_jump_end > 8:
+            deadline = (hit_goal_pt[0] - 0.03) if hit_goal_pt is not None else 1.4
+            plan = self._plan_intercept_jump(ox, oy, ovx, flight, stamina, deadline, still)
+            if plan is not None:
+                self.jump = {**plan, "grab": True}
+                self.jump_t = 1
+                return mirror_bits(plan["init_bits"]) if is_red else plan["init_bits"]
+
+        # 5. Smart ground positioning: meet incoming low shots cleanly by moving to intercept spot & jumping BEFORE arrival!
+        if hit_goal_pt is not None:
+            # Find where incoming shot crosses x ~ 140..250 so we meet/jump above it!
+            cross_pt = next(((t, qx, qy) for t, qx, qy, _, _ in flight if 90.0 <= qx <= 260.0), hit_goal_pt)
+            spot_x = max(75.0, min(280.0, cross_pt[1]))
+            # If ball is low & arriving soon (t <= 0.45s) and we're near its path, POP UP RIGHT NOW to hover above it!
+            if on_floor and cross_pt[2] > 370.0 and cross_pt[0] <= 0.48 and abs(ox - spot_x) < 70.0 and step_num - self.last_jump_end > 8:
+                spec = JUMP_MODES[1] if stamina >= 510.0 else JUMP_MODES[0]
+                jc, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, 0, 12, jump_spec=spec)
+                if jc >= 8.0:
+                    jname, vy0, bt, hut, _, jbits = spec
+                    self.jump = {"type": jname, "vy0": vy0, "boost_ticks": bt, "hold_up_ticks": hut, "init_bits": jbits, "dir_h": 0, "grab": True}
+                    self.jump_t = 1
+                    return mirror_bits(jbits) if is_red else jbits
+        elif ours and not own_throw_flying:
+            spot_x = max(75.0, min(315.0, bx - 55.0))
+        else:
+            spot_x = 190.0
+
+        if on_floor:
+            dx_spot = spot_x - ox
+            want_v = max(-GROUND_VMAX, min(GROUND_VMAX, dx_spot * 2.2))
+            if abs(dx_spot) < 8.0 and abs(ovx) < 8.0:
+                bits = 0
+            elif want_v > ovx + 6.0:
+                bits = RIGHT
+            elif want_v < ovx - 6.0:
+                bits = LEFT
+            else:
+                bits = 0
+        else:
+            h_air = self._air_steer(ox, oy, ovx, ovy, flight, still, False)
+            bits = LEFT if h_air < 0 else (RIGHT if h_air > 0 else 0)
+
+        bits = self._safety_layer(ox, oy, ovx, ovy, flight, bits, stamina, still, step_num)
+        return mirror_bits(bits) if is_red else bits
 
 
 class WdbGymEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, stage: int = 2, max_steps: int = 1200, selfplay_json: str = "", selfplay_dir: str = ""):
+    def __init__(self, stage: int = 2, max_steps: int = 1200, selfplay_json: str = "", selfplay_dir: str = "", force_opp_mode: str = ""):
         super().__init__()
         self.stage = stage
         self.max_steps = max_steps
         self.selfplay_json = selfplay_json
         self.selfplay_dir = selfplay_dir
+        self.force_opp_mode = force_opp_mode
         self.pool_cache: dict[str, tuple[float, NumpyOppPolicy]] = {}
         self.opp_net = NumpyOppPolicy(selfplay_json) if (selfplay_json and os.path.exists(selfplay_json)) else None
         self.opp_mtime = os.path.getmtime(selfplay_json) if self.opp_net else 0.0
-        self.tape_fallback_net: NumpyOppPolicy | None = None
-        self.opp_mode = "scripted"
+        self.rule_boss = RuleBoss(enable_playbook=False)
+        self.opp_mode = "rule_boss"
         self.opp_tape = None
         self.opp_tape_broken = False
         self.action_space = spaces.Discrete(len(ACTION_TABLE))
@@ -191,30 +697,33 @@ class WdbGymEnv(gym.Env):
         self.self_id = 0 if self.self_team == TEAM_RED else 1
         self.opp_id = 1 - self.self_id
 
+        self.rule_boss.reset()
         self.opp_tape = None
         self.opp_tape_broken = False
-        self.tape_fallback_net = None
 
-        if self.stage == 1:
+        if self.force_opp_mode:
+            self.opp_mode = self.force_opp_mode
+            if self.opp_mode == "tape" and SIM_TAPES:
+                self.opp_tape = random.choice(SIM_TAPES)
+        elif self.stage == 1:
             self.opp_mode = "idle"
         elif self.stage == 2:
-            if KICKOFF_TAPES and random.random() < 0.7:
+            if SIM_TAPES and random.random() < 0.40:
                 self.opp_mode = "tape"
-                self.opp_tape = random.choice(KICKOFF_TAPES)["canon"]
+                self.opp_tape = random.choice(SIM_TAPES)
             else:
-                self.opp_mode = "scripted"
+                self.opp_mode = "rule_boss"
         else:
             r = random.random()
             sp = self._pick_selfplay_opp()
             if sp is not None and r < 0.55:
                 self.opp_net = sp
                 self.opp_mode = "selfplay"
-            elif KICKOFF_TAPES and r < 0.85:
+            elif SIM_TAPES and r < 0.75:
                 self.opp_mode = "tape"
-                self.opp_tape = random.choice(KICKOFF_TAPES)["canon"]
-                self.tape_fallback_net = sp
+                self.opp_tape = random.choice(SIM_TAPES)
             else:
-                self.opp_mode = "scripted"
+                self.opp_mode = "rule_boss"
 
         res = self._rpc({
             "cmd": "reset",
@@ -239,15 +748,11 @@ class WdbGymEnv(gym.Env):
             opp_obs = build_obs_py(self.state, self.opp_id, self.self_id, not self.mirror)
             opp_raw = ACTION_TABLE[self.opp_net.act(opp_obs)]
             opp_bits = mirror_bits(opp_raw) if (not self.mirror) else opp_raw
-        elif self.opp_mode == "tape" and not self.opp_tape_broken and self.opp_tape is not None and (self.steps - 1) < len(self.opp_tape):
-            tape_raw = self.opp_tape[self.steps - 1]
+        elif self.opp_mode == "tape" and not self.opp_tape_broken and self.opp_tape is not None and (self.steps - 1) < len(self.opp_tape["canon"]):
+            tape_raw = self.opp_tape["canon"][self.steps - 1]
             opp_bits = mirror_bits(tape_raw) if (self.opp_team == TEAM_RED) else tape_raw
-        elif self.opp_mode == "tape" and self.tape_fallback_net is not None:
-            opp_obs = build_obs_py(self.state, self.opp_id, self.self_id, not self.mirror)
-            opp_raw = ACTION_TABLE[self.tape_fallback_net.act(opp_obs)]
-            opp_bits = mirror_bits(opp_raw) if (not self.mirror) else opp_raw
         else:
-            opp_bits = scripted_opponent(self.state, self.opp_id)
+            opp_bits = self.rule_boss.act(self.state, self.opp_id, self.self_id, self.steps - 1)
 
         res = self._rpc({
             "cmd": "step",
@@ -257,14 +762,12 @@ class WdbGymEnv(gym.Env):
         self.state = res["state"]
         winner = res["winner"]
 
-        if self.opp_mode == "tape" and not self.opp_tape_broken:
-            m_now = self.state["discs"].get(str(self.self_id)) or {}
-            o_now = self.state["discs"].get(str(self.opp_id)) or {}
-            if m_now.get("alive"):
+        if self.opp_mode == "tape" and not self.opp_tape_broken and self.opp_tape is not None:
+            exp = _expected_ball_at(self.opp_tape.get("traj"), self.steps - 1)
+            if exp is not None:
                 bn = self.state["ball"]
-                dm = math.hypot(bn["x"] - m_now.get("x", 0), bn["y"] - m_now.get("y", 0))
-                do = math.hypot(bn["x"] - o_now.get("x", 999), bn["y"] - o_now.get("y", 999)) if o_now.get("alive") else 999.0
-                if m_now.get("holdingBall") or (dm < 52.0 and do > 95.0):
+                bx_c = (WIDTH - bn["x"]) if (self.opp_team == TEAM_RED) else bn["x"]
+                if math.hypot(bx_c - exp[0], bn["y"] - exp[1]) > 55.0:
                     self.opp_tape_broken = True
 
         reward = self._compute_reward(prev_state, self.state, int(action), winner)
@@ -315,7 +818,6 @@ class WdbGymEnv(gym.Env):
                     if dist > 95.0:
                         r -= 0.008
                 else:
-                    # Ball is across the center barrier on opponent side: hold goalie/mid spacing, don't glue to x=352!
                     if canon_bx > HALF_W + 60.0 and canon_vx < 90.0:
                         if 115.0 <= canon_sx <= 260.0:
                             r += 0.002
