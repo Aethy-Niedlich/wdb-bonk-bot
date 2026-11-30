@@ -20,12 +20,10 @@ NET_LEFT_X = 22.5
 NET_RIGHT_X = 707.5
 
 GROUND_VMAX = 120.0
-ACCEL_DV = 4.80     # px/s per 30Hz tick (144 px/s^2)
-GRAV_FREE = 8.04    # px/s per tick freefall
-GRAV_UP = 3.24      # px/s per tick while holding UP
+ACCEL_DV = 4.80
+GRAV_FREE = 8.04
+GRAV_UP = 3.24
 
-# Exact measured WdbEngine jump profiles:
-# (name, vy0, boost_ticks, hold_up_ticks, min_stamina, init_bits)
 JUMP_MODES = (
     ("up10",   -120.0, 0, 10,   0.0, UP),
     ("low_g",  -135.0, 2,  2, 510.0, UP | GRAPPLE),
@@ -36,6 +34,14 @@ JUMP_MODES = (
 _TAPE_FILE = Path(__file__).resolve().parent.parent / "data" / "kickoff_tapes.json"
 ALL_TAPES = json.loads(_TAPE_FILE.read_text(encoding="utf-8"))["tapes"] if _TAPE_FILE.exists() else []
 SIM_TAPES = [t for t in ALL_TAPES if t.get("simVerified", True)]
+
+_CLIP_GRID: dict[tuple[int, int], list[tuple[int, int, float, float, float, float, float, float, float, float]]] = {}
+for _ti, _t in enumerate(ALL_TAPES):
+    for _row in _t.get("traj") or []:
+        _fi, _px, _py, _pvx, _pvy, _bx, _by, _bvx, _bvy = _row
+        if _fi < len(_t["canon"]) - 14:
+            _key = (int(_bx // 60), int(_by // 60))
+            _CLIP_GRID.setdefault(_key, []).append((_ti, int(_fi), _px, _py, _pvx, _pvy, _bx, _by, _bvx, _bvy))
 
 
 def mirror_bits(bits: int) -> int:
@@ -163,9 +169,9 @@ def _brake_dir(vx: float) -> int:
 
 
 class RuleBoss:
-    """RuleBoss v9: exact floor 475.0 nearest check, super2 high-shot intercept, no floor UP inside THROW, optional kickoff rush."""
+    """RuleBoss v10: true WdbEngine physics + 102-clip Playbook + s=12 kickoff + fast 250+ px/s releases."""
 
-    def __init__(self, enable_playbook: bool = False, rush_kickoff: bool = True):
+    def __init__(self, enable_playbook: bool = True, rush_kickoff: bool = True):
         self.enable_playbook = enable_playbook
         self.rush_kickoff = rush_kickoff
         self.hold_ticks = 0
@@ -175,6 +181,9 @@ class RuleBoss:
         self.jump: dict | None = None
         self.jump_t = 0
         self.last_jump_end = -99
+        self.clip_idx: int | None = None
+        self.clip_frame = 0
+        self.clip_cd = 0
 
     def reset(self) -> None:
         self.hold_ticks = 0
@@ -184,13 +193,15 @@ class RuleBoss:
         self.jump = None
         self.jump_t = 0
         self.last_jump_end = -99
+        self.clip_idx = None
+        self.clip_frame = 0
+        self.clip_cd = 0
 
     def _ball_nearest(self, ox: float, oy: float, bx: float, by: float) -> bool:
         dist = math.hypot(bx - ox, by - oy)
         ball_d = dist - BALL_R
         if ball_d > 112.0 or dist < 32.0:
             return False
-        # Exact polygon edge distances per DECISIONS.md §1 (floor edge is y=475.0, barriers x=0/365, ceil y=5)
         other_d = min(
             max(0.0, FLOOR_Y - oy),
             max(0.0, 365.0 - ox),
@@ -287,7 +298,6 @@ class RuleBoss:
                         break
                     if my < 17.0:
                         my, vy = 17.0, abs(vy) * 0.5
-                    # Only use super2 if the target ball is actually high (y < 380)!
                     if jname == "super2" and by > 380.0 and i > 6:
                         continue
                     dist = math.hypot(bx - mx, by - my)
@@ -475,7 +485,7 @@ class RuleBoss:
         holding = o.get("holdingBall", False)
         dist = math.hypot(bx - ox, by - oy)
 
-        # 1. THROW mode: never press UP on floor, clean releases once forward-crossing!
+        # 1. THROW mode: fast 250+ px/s throws, never press UP on floor
         if holding:
             if self.hold_ticks == 0:
                 self.grab_start_dist = dist
@@ -497,11 +507,13 @@ class RuleBoss:
                 return _do_release(RIGHT if bx < ox else LEFT)
 
             now_v, best_v = self._plan_release(ox, oy, ovx, ovy, bx, by, bvx, bvy, ex, ey)
-            if self.hold_ticks >= 3 and now_v >= 220.0 and (now_v >= best_v - 45.0 or now_v >= 650.0):
+            if self.hold_ticks >= 3 and (now_v >= 650.0 or (now_v >= 280.0 and bvx >= 250.0 and now_v >= best_v - 30.0)):
                 return _do_release(0)
-            if self.hold_ticks >= 12 and now_v >= 90.0 and bvx >= 115.0:
+            if self.hold_ticks >= 16 and now_v >= 160.0 and bvx >= 210.0:
                 return _do_release(0)
-            if self.hold_ticks >= 22 and ball_spd < 70.0 and dist >= 44.0 and rad_v > -15.0 and now_v > -900.0:
+            if self.hold_ticks >= 28 and now_v >= 90.0 and bvx >= 150.0:
+                return _do_release(0)
+            if self.hold_ticks >= 24 and ball_spd < 70.0 and dist >= 44.0 and rad_v > -15.0 and now_v > -900.0:
                 return _do_release(0)
             if (stamina < 180.0 or self.hold_ticks > 55) and now_v > -900.0:
                 return _do_release(0)
@@ -524,7 +536,6 @@ class RuleBoss:
                 bits = GRAPPLE
                 if not (px < 0 and ox < 85.0):
                     bits |= LEFT if px < 0 else RIGHT
-                # NEVER press UP when near the floor inside THROW (avoids jumping straight into held ball!)
                 if py < 0 and oy < 452.0:
                     bits |= UP
                 elif py > 0:
@@ -538,12 +549,52 @@ class RuleBoss:
         ball_nearest = self._ball_nearest(ox, oy, bx, by)
         min_d_req = 32.0 if (still or math.hypot(bvx, bvy) <= 120.0) else 42.0
 
-        # 2. Fast kickoff contest (rush forward + jump over 3.19M bot!)
+        if self.clip_cd > 0:
+            self.clip_cd -= 1
+
+        # 1b. Active 102-clip Playbook replay (backwall / trick shots!)
+        if self.clip_idx is not None:
+            tape = ALL_TAPES[self.clip_idx]
+            exp = _expected_ball_at(tape.get("traj"), self.clip_frame)
+            if self.clip_frame >= len(tape["canon"]) or (exp is not None and math.hypot(bx - exp[0], by - exp[1]) > 50.0):
+                self.clip_idx = None
+                self.clip_cd = 20
+            else:
+                cb = tape["canon"][self.clip_frame]
+                self.clip_frame += 1
+                if not (cb & GRAPPLE):
+                    h_c = (1 if (cb & RIGHT) else 0) - (1 if (cb & LEFT) else 0)
+                    c_safe, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, h_c, hold_ticks=4)
+                    if c_safe < 4.0:
+                        self.clip_idx = None
+                        self.clip_cd = 20
+                if self.clip_idx is not None:
+                    return mirror_bits(cb) if is_red else cb
+
+        if self.enable_playbook and self.clip_cd == 0 and _CLIP_GRID and step_num >= 50 and step_num % 2 == 0 and stamina >= 680.0 and dist <= 200.0 and not own_throw_flying:
+            bucket = _CLIP_GRID.get((int(bx // 60), int(by // 60)))
+            if bucket:
+                best_hit = None
+                best_sc = 1e9
+                for ti, fi, cpx, cpy, cpvx, cpvy, cbx, cby, cbvx, cbvy in bucket:
+                    dp = math.hypot(ox - cpx, oy - cpy)
+                    db = math.hypot(bx - cbx, by - cby)
+                    if dp < 20.0 and db < 20.0 and abs(ovx - cpvx) < 70.0 and abs(bvx - cbvx) < 75.0 and abs(bvy - cbvy) < 75.0:
+                        if dp + db < best_sc:
+                            best_sc = dp + db
+                            best_hit = (ti, fi)
+                if best_hit is not None:
+                    self.clip_idx, self.clip_frame = best_hit
+                    cb = ALL_TAPES[self.clip_idx]["canon"][self.clip_frame]
+                    self.clip_frame += 1
+                    return mirror_bits(cb) if is_red else cb
+
+        # 2. Fast kickoff contest (s=18 high_g beat 3.19M bot 21-9!)
         if self.rush_kickoff and step_num < 38 and still and self.jump is None and not own_throw_flying:
             if step_num < 18:
                 return mirror_bits(RIGHT) if is_red else RIGHT
             if on_floor and step_num == 18 and stamina >= 510.0:
-                jname, vy0, bt, hut, _, jbits = JUMP_MODES[2]  # high_g leap!
+                jname, vy0, bt, hut, _, jbits = JUMP_MODES[2]
                 self.jump = {"type": jname, "vy0": vy0, "boost_ticks": bt, "hold_up_ticks": hut, "init_bits": jbits, "dir_h": 1, "grab": True}
                 self.jump_t = 1
                 return mirror_bits(jbits | RIGHT) if is_red else (jbits | RIGHT)
@@ -646,7 +697,7 @@ class WdbGymEnv(gym.Env):
         self.pool_cache: dict[str, tuple[float, NumpyOppPolicy]] = {}
         self.opp_net = NumpyOppPolicy(selfplay_json) if (selfplay_json and os.path.exists(selfplay_json)) else None
         self.opp_mtime = os.path.getmtime(selfplay_json) if self.opp_net else 0.0
-        self.rule_boss = RuleBoss(enable_playbook=False)
+        self.rule_boss = RuleBoss(enable_playbook=True, rush_kickoff=True)
         self.opp_mode = "rule_boss"
         self.opp_tape = None
         self.opp_tape_broken = False

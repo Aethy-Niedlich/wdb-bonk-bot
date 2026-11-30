@@ -222,7 +222,7 @@ async function main() {
         lastDecisionFrame = simFrame;
         const d = latestState.discs[String(me.id)];
         let bits = 0;
-        if (d && d.alive && latestState.ftu <= 0) {
+        if (d && d.alive && latestState.ftu < 0) {
           const mirror = me.team === TEAM_RED;
           const obs = buildObs(latestState, me.id, opp.id, mirror);
           const rawBits = ACTION_TABLE[policy.act(obs)] ?? 0;
