@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
-from wdb_env import WdbGymEnv
+from wdb_env import ACTION_TABLE, WdbGymEnv
 
 
 def main():
@@ -19,10 +19,19 @@ def main():
 
     obs = np.fromfile("data/bc_obs.bin", dtype="<f4").reshape(-1, 30)
     act = np.fromfile("data/bc_act.bin", dtype="<i4").astype(np.int64)
-    print(f"Loaded BC dataset: {len(act)} samples")
+    n_act = len(ACTION_TABLE)
+    counts = np.bincount(act, minlength=n_act).astype(np.float32)
+    hg_count = int(sum(counts[i] for i, b in enumerate(ACTION_TABLE) if (b & 48) == 48))
+    print(f"Loaded BC dataset: {len(act)} samples | actions={n_act} | Heavy+Grapple samples={hg_count}")
+
+    # Mild capped inverse-sqrt weights so rare jump/grab/superjump frames survive alongside walking
+    nz = counts > 0
+    weights = np.ones(n_act, dtype=np.float32)
+    max_c = float(counts.max())
+    weights[nz] = np.clip((max_c / counts[nz]) ** 0.35, 1.0, 4.5)
 
     vec_cls = SubprocVecEnv if args.envs > 1 else DummyVecEnv
-    env = vec_cls([lambda: WdbGymEnv(stage=2) for _ in range(args.envs)])
+    env = vec_cls([lambda: WdbGymEnv(tier=2) for _ in range(args.envs)])
     model = PPO(
         "MlpPolicy",
         env,
@@ -44,12 +53,16 @@ def main():
         + list(policy.action_net.parameters())
     )
     opt = torch.optim.Adam(actor_params, lr=1e-3)
-    loss_fn = nn.CrossEntropyLoss()
+    loss_fn = nn.CrossEntropyLoss(weight=torch.from_numpy(weights))
 
+    # Contiguous block split (~256 frames per block) so adjacent frames don't leak into val
     rng = np.random.default_rng(42)
-    idx = rng.permutation(len(act))
-    split = int(0.9 * len(act))
-    tr_idx, va_idx = idx[:split], idx[split:]
+    block = 256
+    blocks = [np.arange(i, min(i + block, len(act))) for i in range(0, len(act), block)]
+    rng.shuffle(blocks)
+    cut = max(1, int(0.9 * len(blocks)))
+    tr_idx = np.concatenate(blocks[:cut])
+    va_idx = np.concatenate(blocks[cut:]) if cut < len(blocks) else tr_idx[-1000:]
 
     policy.train()
     for ep in range(1, args.epochs + 1):
@@ -71,10 +84,9 @@ def main():
             vfeat = policy.extract_features(xv, policy.pi_features_extractor)
             vlogits = policy.action_net(policy.mlp_extractor.forward_actor(vfeat))
             acc = (vlogits.argmax(dim=-1) == yv).float().mean().item()
-        if ep % 5 == 0 or ep == 1:
-            print(f"BC epoch {ep:2d}/{args.epochs} | val acc = {acc*100:.1f}%")
+        if ep % 5 == 0 or ep == 1 or ep == args.epochs:
+            print(f"BC epoch {ep:2d}/{args.epochs} | block-val acc = {acc*100:.1f}%")
 
-    # Critic warmup: freeze actor so value head calibrates without scrambling BC weights
     if args.warmup_steps > 0:
         print(f"=== Warming up critic for {args.warmup_steps} steps (actor frozen) ===")
         w_before = policy.action_net.weight.detach().clone()

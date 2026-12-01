@@ -131,7 +131,15 @@ export class WdbEngine {
         const d = s.discs[i];
         if (!d) continue;
         const py = d.y * PPM;
+        let rope = null;
+        if (d.swing && typeof d.swing.b === 'number' && s?.physics?.bodies?.[d.swing.b]) {
+          const rb = s.physics.bodies[d.swing.b];
+          const ca = Math.cos(rb.a || 0), sa = Math.sin(rb.a || 0);
+          const lx = d.swing.p?.[0] ?? 0, ly = d.swing.p?.[1] ?? 0;
+          rope = [(rb.p[0] + ca * lx - sa * ly) * PPM, (rb.p[1] + sa * lx + ca * ly) * PPM];
+        }
         discs[String(i)] = {
+          rope,
           x: d.x * PPM,
           y: py,
           xv: d.xv * PPM,

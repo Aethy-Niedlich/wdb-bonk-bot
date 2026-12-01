@@ -24,7 +24,16 @@ async function connect(): Promise<BonkRoom> {
 
   if (ROOM_URL) {
     console.log('Joining practice room:', ROOM_URL);
-    return joinRoom(ROOM_URL, { auth });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        return await joinRoom(ROOM_URL, { auth, password: process.env.BONK_ROOM_PASS ?? '', timeoutMs: 25000 });
+      } catch (e) {
+        console.warn(`[joinRoom attempt ${attempt}/3 failed]`, (e as Error).message);
+        if (attempt === 3) throw e;
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+    }
+    throw new Error('unreachable');
   }
   if (auth.type !== 'registered') {
     throw new Error('Creating a room requires BONK_USER & BONK_PASS, or set BONK_ROOM_URL to join yours.');

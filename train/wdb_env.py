@@ -7,7 +7,10 @@ from gymnasium import spaces
 
 TEAM_RED, TEAM_BLUE = 2, 3
 LEFT, RIGHT, UP, DOWN, HEAVY, GRAPPLE = 1, 2, 4, 8, 16, 32
-ACTION_TABLE = [h | v | m for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN) for m in (0, HEAVY, GRAPPLE)]
+ACTION_TABLE = (
+    [h | v | m for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN) for m in (0, HEAVY, GRAPPLE)]
+    + [h | v | HEAVY | GRAPPLE for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN)]
+)
 OBS_SIZE = 30
 HALF_W, WIDTH = 365.0, 730.0
 BALL_MAX_V = 600.0
@@ -23,12 +26,13 @@ GROUND_VMAX = 120.0
 ACCEL_DV = 4.80
 GRAV_FREE = 8.04
 GRAV_UP = 3.24
+BALL_GRAV = 120.0
 
 JUMP_MODES = (
     ("up10",   -120.0, 0, 10,   0.0, UP),
-    ("low_g",  -135.0, 2,  2, 510.0, UP | GRAPPLE),
-    ("high_g", -145.0, 2, 24, 510.0, UP | GRAPPLE),
-    ("super2", -280.0, 2,  2, 550.0, UP | HEAVY | GRAPPLE),
+    ("low_g",  -135.0, 2,  2, 620.0, UP | GRAPPLE),
+    ("high_g", -145.0, 2, 24, 620.0, UP | GRAPPLE),
+    ("super2", -280.0, 2,  2, 640.0, UP | HEAVY | GRAPPLE),
 )
 
 _TAPE_FILE = Path(__file__).resolve().parent.parent / "data" / "kickoff_tapes.json"
@@ -36,12 +40,29 @@ ALL_TAPES = json.loads(_TAPE_FILE.read_text(encoding="utf-8"))["tapes"] if _TAPE
 SIM_TAPES = [t for t in ALL_TAPES if t.get("simVerified", True)]
 
 _CLIP_GRID: dict[tuple[int, int], list[tuple[int, int, float, float, float, float, float, float, float, float]]] = {}
+_KO_OPENERS: list[tuple[int, int]] = []
 for _ti, _t in enumerate(ALL_TAPES):
-    for _row in _t.get("traj") or []:
+    _traj = _t.get("traj") or []
+    for _row in _traj:
         _fi, _px, _py, _pvx, _pvy, _bx, _by, _bvx, _bvy = _row
         if _fi < len(_t["canon"]) - 14:
             _key = (int(_bx // 60), int(_by // 60))
             _CLIP_GRID.setdefault(_key, []).append((_ti, int(_fi), _px, _py, _pvx, _pvy, _bx, _by, _bvx, _bvy))
+    if _t.get("simVerified", True) and _traj:
+        _b0 = _traj[0]
+        if abs(_b0[5] - HALF_W) < 20.0 and abs(_b0[1] - 265.0) < 25.0:
+            _cross = next((int(_r[0]) for _r in _traj if _r[0] <= 220 and _r[5] > 435.0 and _r[7] >= 200.0), None)
+            if _cross is not None:
+                _KO_OPENERS.append((_ti, min(len(_t["canon"]), max(60, _cross + 4))))
+
+# Soft-promotion curriculum opponent mixes (Google AI Mode + handoff)
+TIER_MIXES = {
+    0: [("idle", 1.00)],
+    1: [("easy", 0.80), ("idle", 0.20)],
+    2: [("medium", 0.75), ("easy", 0.20), ("idle", 0.05)],
+    3: [("hard", 0.45), ("tape", 0.25), ("medium", 0.20), ("easy", 0.10)],
+    4: [("selfplay", 0.70), ("hard", 0.15), ("tape", 0.10), ("medium", 0.05)],
+}
 
 
 def mirror_bits(bits: int) -> int:
@@ -87,6 +108,7 @@ def build_obs_py(state: dict, self_id: int, opp_id: int, mirror: bool) -> np.nda
 class NumpyOppPolicy:
     def __init__(self, json_path: str):
         data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+        self.action_table = list(data.get("actionTable") or ACTION_TABLE)
         self.layers = []
         for l in data["layers"]:
             w = np.frombuffer(base64.b64decode(l["w"]), dtype="<f4").reshape(l["out"], l["in"]).copy()
@@ -102,6 +124,10 @@ class NumpyOppPolicy:
         probs = np.exp(logits)
         probs /= np.sum(probs)
         return int(np.random.choice(len(probs), p=probs))
+
+    def act_bits(self, obs: np.ndarray) -> int:
+        idx = self.act(obs)
+        return self.action_table[idx] if idx < len(self.action_table) else 0
 
 
 def _expected_ball_at(traj: list, frame_i: int) -> tuple[float, float] | None:
@@ -130,30 +156,24 @@ def _sim_flight(bx: float, by: float, bvx: float, bvy: float, horizon_s: float =
     path = [(0.0, bx, by, bvx, bvy)]
     x, y, vx, vy = bx, by, bvx, bvy
     n = max(1, int(round(horizon_s / dt)))
-    e = 0.85
     for i in range(1, n + 1):
         t = i * dt
-        vy += 240.0 * dt
+        vy += BALL_GRAV * dt
         x += vx * dt
         y += vy * dt
         if y > FLOOR_Y - BALL_R:
             y = FLOOR_Y - BALL_R
-            if vy > 0:
-                vy = -vy * e
-                vx *= 0.985
+            if vy > 0: vy = 0.0
         elif y < CEIL_Y + BALL_R:
             y = CEIL_Y + BALL_R
-            if vy < 0:
-                vy = -vy * e
+            if vy < 0: vy = 0.0
         if y < NET_Y0:
             if x < NET_LEFT_X + BALL_R:
                 x = NET_LEFT_X + BALL_R
-                if vx < 0:
-                    vx = -vx * e
+                if vx < 0: vx = 0.0
             elif x > NET_RIGHT_X - BALL_R:
                 x = NET_RIGHT_X - BALL_R
-                if vx > 0:
-                    vx = -vx * e
+                if vx > 0: vx = 0.0
         path.append((t, x, y, vx, vy))
         if _in_net(x, y, "ours") or _in_net(x, y, "theirs"):
             break
@@ -169,11 +189,13 @@ def _brake_dir(vx: float) -> int:
 
 
 class RuleBoss:
-    """RuleBoss v10: true WdbEngine physics + 102-clip Playbook + s=12 kickoff + fast 250+ px/s releases."""
+    """Verified-physics RuleBoss (zero-bounce, 120 ball grav, 500-cliff guard, kickoff openers + 102 Playbook)."""
 
-    def __init__(self, enable_playbook: bool = True, rush_kickoff: bool = True):
+    def __init__(self, enable_playbook: bool = True, rush_kickoff: bool = True, reaction_stride: int = 1):
         self.enable_playbook = enable_playbook
         self.rush_kickoff = rush_kickoff
+        self.reaction_stride = max(1, reaction_stride)
+        self.last_bits = 0
         self.hold_ticks = 0
         self.grab_start_dist = 0.0
         self.no_regrab_until = -1
@@ -183,9 +205,11 @@ class RuleBoss:
         self.last_jump_end = -99
         self.clip_idx: int | None = None
         self.clip_frame = 0
+        self.ko_stop: int | None = None
         self.clip_cd = 0
 
     def reset(self) -> None:
+        self.last_bits = 0
         self.hold_ticks = 0
         self.grab_start_dist = 0.0
         self.no_regrab_until = -1
@@ -195,6 +219,7 @@ class RuleBoss:
         self.last_jump_end = -99
         self.clip_idx = None
         self.clip_frame = 0
+        self.ko_stop = None
         self.clip_cd = 0
 
     def _ball_nearest(self, ox: float, oy: float, bx: float, by: float) -> bool:
@@ -266,7 +291,7 @@ class RuleBoss:
                 if my >= 462.5:
                     my, vy, on_floor = 463.0, 0.0, True
                 elif my < 17.0:
-                    my, vy = 17.0, abs(vy) * 0.5
+                    my, vy = 17.0, 0.0
             c = math.hypot(bx - mx, by - my) - touch
             if c < min_c:
                 min_c = c
@@ -286,7 +311,7 @@ class RuleBoss:
                 found = None
                 limit = min(len(flight), 42)
                 for i in range(1, limit):
-                    t, bx, by, bvx, bvy = flight[i]
+                    t, bx, by, _, _ = flight[i]
                     if t > deadline:
                         break
                     if i > bt and dir_h != 0:
@@ -297,7 +322,7 @@ class RuleBoss:
                     if my >= 462.5:
                         break
                     if my < 17.0:
-                        my, vy = 17.0, abs(vy) * 0.5
+                        my, vy = 17.0, 0.0
                     if jname == "super2" and by > 380.0 and i > 6:
                         continue
                     dist = math.hypot(bx - mx, by - my)
@@ -422,7 +447,7 @@ class RuleBoss:
         on_floor = oy >= 462.5 - 8.0
         h = (1 if (bits & RIGHT) else 0) - (1 if (bits & LEFT) else 0)
         kill_m = 4.0 if still else 10.0
-        planned, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, h, hold_ticks=4)
+        planned, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, h, hold_ticks=10)
         if planned >= kill_m and not (ox < 57.0 and h < 0):
             return bits
 
@@ -467,8 +492,14 @@ class RuleBoss:
         if not o or not o.get("alive", True):
             self.reset()
             return 0
-        e = state["discs"].get(str(self_id)) or {}
+        if self.reaction_stride > 1 and (step_num % self.reaction_stride != 0) and not o.get("holdingBall"):
+            return self.last_bits
+        bits_out = self._act_core(state, o, self_id, step_num)
+        self.last_bits = bits_out
+        return bits_out
 
+    def _act_core(self, state: dict, o: dict, self_id: int, step_num: int) -> int:
+        e = state["discs"].get(str(self_id)) or {}
         b = state["ball"]
         is_red = o.get("team") == TEAM_RED
         cx = (lambda x: WIDTH - x) if is_red else (lambda x: x)
@@ -485,7 +516,7 @@ class RuleBoss:
         holding = o.get("holdingBall", False)
         dist = math.hypot(bx - ox, by - oy)
 
-        # 1. THROW mode: fast 250+ px/s throws, never press UP on floor
+        # 1. THROW mode
         if holding:
             if self.hold_ticks == 0:
                 self.grab_start_dist = dist
@@ -504,7 +535,8 @@ class RuleBoss:
             rad_v = ((bx - ox) * (bvx - ovx) + (by - oy) * (bvy - ovy)) / max(1.0, dist)
             ball_spd = math.hypot(bvx, bvy)
             if (dist < 38.0 and rad_v < -25.0) or dist < 30.0:
-                return _do_release(RIGHT if bx < ox else LEFT)
+                esc = (RIGHT if bx < ox else LEFT) | (UP if (by > oy and oy < 452.0) else 0)
+                return _do_release(esc)
 
             now_v, best_v = self._plan_release(ox, oy, ovx, ovy, bx, by, bvx, bvy, ex, ey)
             if self.hold_ticks >= 3 and (now_v >= 650.0 or (now_v >= 280.0 and bvx >= 250.0 and now_v >= best_v - 30.0)):
@@ -515,10 +547,11 @@ class RuleBoss:
                 return _do_release(0)
             if self.hold_ticks >= 24 and ball_spd < 70.0 and dist >= 44.0 and rad_v > -15.0 and now_v > -900.0:
                 return _do_release(0)
-            if (stamina < 180.0 or self.hold_ticks > 55) and now_v > -900.0:
+            if (stamina <= 560.0 or self.hold_ticks > 55) and now_v > -900.0:
                 return _do_release(0)
-            if stamina < 110.0 or self.hold_ticks > 80:
-                return _do_release(RIGHT if bx < ox else LEFT)
+            if stamina <= 525.0 or self.hold_ticks > 80:
+                esc = (RIGHT if bx < ox else LEFT) | (UP if (by > oy and oy < 452.0) else 0)
+                return _do_release(esc)
 
             if ox < 80.0:
                 bits = RIGHT | GRAPPLE
@@ -538,7 +571,7 @@ class RuleBoss:
                     bits |= LEFT if px < 0 else RIGHT
                 if py < 0 and oy < 452.0:
                     bits |= UP
-                elif py > 0:
+                elif py > 0 and by < oy - 20.0 and oy < 395.0:
                     bits |= DOWN
             return mirror_bits(bits) if is_red else bits
 
@@ -549,20 +582,27 @@ class RuleBoss:
         ball_nearest = self._ball_nearest(ox, oy, bx, by)
         min_d_req = 32.0 if (still or math.hypot(bvx, bvy) <= 120.0) else 42.0
 
+        # 0. Kickoff opener clip (no c_safe f=12 false-abort!)
+        if self.rush_kickoff and step_num == 0 and self.clip_idx is None and _KO_OPENERS:
+            self.clip_idx, self.ko_stop = random.choice(_KO_OPENERS)
+            self.clip_frame = 0
+
         if self.clip_cd > 0:
             self.clip_cd -= 1
 
-        # 1b. Active 102-clip Playbook replay (backwall / trick shots!)
+        # 1b. Active Playbook / Kickoff replay
         if self.clip_idx is not None:
             tape = ALL_TAPES[self.clip_idx]
             exp = _expected_ball_at(tape.get("traj"), self.clip_frame)
-            if self.clip_frame >= len(tape["canon"]) or (exp is not None and math.hypot(bx - exp[0], by - exp[1]) > 50.0):
+            stop_lim = self.ko_stop if self.ko_stop is not None else len(tape["canon"])
+            if self.clip_frame >= stop_lim or (exp is not None and math.hypot(bx - exp[0], by - exp[1]) > 50.0):
                 self.clip_idx = None
-                self.clip_cd = 20
+                self.ko_stop = None
+                self.clip_cd = 15
             else:
                 cb = tape["canon"][self.clip_frame]
                 self.clip_frame += 1
-                if not (cb & GRAPPLE):
+                if (self.ko_stop is None) and not (cb & GRAPPLE):
                     h_c = (1 if (cb & RIGHT) else 0) - (1 if (cb & LEFT) else 0)
                     c_safe, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, h_c, hold_ticks=4)
                     if c_safe < 4.0:
@@ -585,15 +625,16 @@ class RuleBoss:
                             best_hit = (ti, fi)
                 if best_hit is not None:
                     self.clip_idx, self.clip_frame = best_hit
+                    self.ko_stop = None
                     cb = ALL_TAPES[self.clip_idx]["canon"][self.clip_frame]
                     self.clip_frame += 1
                     return mirror_bits(cb) if is_red else cb
 
-        # 2. Fast kickoff contest (s=18 high_g beat 3.19M bot 21-9!)
-        if self.rush_kickoff and step_num < 38 and still and self.jump is None and not own_throw_flying:
+        # 2. Fallback kickoff contest
+        if self.rush_kickoff and not _KO_OPENERS and step_num < 38 and still and self.jump is None and not own_throw_flying:
             if step_num < 18:
                 return mirror_bits(RIGHT) if is_red else RIGHT
-            if on_floor and step_num == 18 and stamina >= 510.0:
+            if on_floor and step_num == 18 and stamina >= 620.0:
                 jname, vy0, bt, hut, _, jbits = JUMP_MODES[2]
                 self.jump = {"type": jname, "vy0": vy0, "boost_ticks": bt, "hold_up_ticks": hut, "init_bits": jbits, "dir_h": 1, "grab": True}
                 self.jump_t = 1
@@ -615,33 +656,30 @@ class RuleBoss:
                 if hold_up:
                     bits |= UP
                 if not on_floor:
-                    if j.get("grab", True) and not own_throw_flying and self.jump_t > bt + 2 and ball_nearest and dist >= min_d_req and stamina > 505.0:
+                    if j.get("grab", True) and not own_throw_flying and self.jump_t > bt + 2 and ball_nearest and dist >= min_d_req and stamina >= 540.0:
                         if self._safe_perpendicular_grab(ox, oy, ovx, ovy, flight, 0, still):
                             self.jump = None
                             self.last_jump_end = step_num
                             return mirror_bits(GRAPPLE) if is_red else GRAPPLE
                     h_air = self._air_steer(ox, oy, ovx, ovy, flight, still, hold_up)
-                    if h_air < 0:
-                        bits |= LEFT
-                    elif h_air > 0:
-                        bits |= RIGHT
+                    if h_air < 0: bits |= LEFT
+                    elif h_air > 0: bits |= RIGHT
             if (on_floor and self.jump_t > bt + 4) or self.jump_t > 60:
                 self.jump = None
                 self.last_jump_end = step_num
             return mirror_bits(bits) if is_red else bits
 
-        # 4. Airborne perpendicular catch
-        if not on_floor and (bx <= 385.0 or step_num < 75) and ball_nearest and dist >= min_d_req and not own_throw_flying and stamina > 505.0:
+        # 4. Airborne catch
+        if not on_floor and (bx <= 385.0 or step_num < 75) and ball_nearest and dist >= min_d_req and not own_throw_flying and stamina >= 540.0:
             if self._safe_perpendicular_grab(ox, oy, ovx, ovy, flight, 0, still):
                 return mirror_bits(GRAPPLE) if is_red else GRAPPLE
 
         # 5. Defense / Goalie intercept planning
         hit_goal_pt = next(((t, qx, qy) for t, qx, qy, _, _ in flight if _in_net(qx, qy, "ours")), None)
-        threat = (hit_goal_pt is not None) or (bx <= 380.0 and bvx < -40.0)
         ours = (bx <= 380.0) or (step_num < 50)
         on_their_rope = (not ours) and (math.hypot(ex - bx, ey - by) < 140.0) and dist > 160.0
 
-        if on_floor and not own_throw_flying and not on_their_rope and (ours or threat) and step_num - self.last_jump_end > 8:
+        if on_floor and not own_throw_flying and not on_their_rope and (ours or hit_goal_pt is not None or (bx <= 380.0 and bvx < -40.0)) and step_num - self.last_jump_end > 8:
             deadline = (hit_goal_pt[0] - 0.03) if hit_goal_pt is not None else 1.4
             plan = self._plan_intercept_jump(ox, oy, ovx, flight, stamina, deadline, still)
             if plan is not None:
@@ -653,14 +691,14 @@ class RuleBoss:
             cross_pt = next(((t, qx, qy) for t, qx, qy, _, _ in flight if 90.0 <= qx <= 260.0), hit_goal_pt)
             spot_x = max(75.0, min(280.0, cross_pt[1]))
             if on_floor and cross_pt[2] > 370.0 and cross_pt[0] <= 0.48 and abs(ox - spot_x) < 70.0 and step_num - self.last_jump_end > 8:
-                spec = JUMP_MODES[1] if stamina >= 510.0 else JUMP_MODES[0]
+                spec = JUMP_MODES[1] if stamina >= 620.0 else JUMP_MODES[0]
                 jc, _, _ = self._sim_motion(ox, oy, ovx, ovy, flight, 0, 12, jump_spec=spec)
                 if jc >= 8.0:
                     jname, vy0, bt, hut, _, jbits = spec
                     self.jump = {"type": jname, "vy0": vy0, "boost_ticks": bt, "hold_up_ticks": hut, "init_bits": jbits, "dir_h": 0, "grab": True}
                     self.jump_t = 1
                     return mirror_bits(jbits) if is_red else jbits
-        elif ours and not own_throw_flying:
+        elif ours and step_num >= self.own_throw_until:
             spot_x = max(75.0, min(315.0, bx - 55.0))
         else:
             spot_x = 190.0
@@ -668,14 +706,10 @@ class RuleBoss:
         if on_floor:
             dx_spot = spot_x - ox
             want_v = max(-GROUND_VMAX, min(GROUND_VMAX, dx_spot * 2.2))
-            if abs(dx_spot) < 8.0 and abs(ovx) < 8.0:
-                bits = 0
-            elif want_v > ovx + 6.0:
-                bits = RIGHT
-            elif want_v < ovx - 6.0:
-                bits = LEFT
-            else:
-                bits = 0
+            if abs(dx_spot) < 8.0 and abs(ovx) < 8.0: bits = 0
+            elif want_v > ovx + 6.0: bits = RIGHT
+            elif want_v < ovx - 6.0: bits = LEFT
+            else: bits = 0
         else:
             h_air = self._air_steer(ox, oy, ovx, ovy, flight, still, False)
             bits = LEFT if h_air < 0 else (RIGHT if h_air > 0 else 0)
@@ -687,20 +721,26 @@ class RuleBoss:
 class WdbGymEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, stage: int = 2, max_steps: int = 1200, selfplay_json: str = "", selfplay_dir: str = "", force_opp_mode: str = ""):
+    def __init__(self, tier: int = 3, max_steps: int = 1200, selfplay_dir: str = "", pool_weights_file: str = "", force_opp_mode: str = ""):
         super().__init__()
-        self.stage = stage
+        self.tier = tier
         self.max_steps = max_steps
-        self.selfplay_json = selfplay_json
         self.selfplay_dir = selfplay_dir
+        self.pool_weights_file = pool_weights_file
         self.force_opp_mode = force_opp_mode
         self.pool_cache: dict[str, tuple[float, NumpyOppPolicy]] = {}
-        self.opp_net = NumpyOppPolicy(selfplay_json) if (selfplay_json and os.path.exists(selfplay_json)) else None
-        self.opp_mtime = os.path.getmtime(selfplay_json) if self.opp_net else 0.0
-        self.rule_boss = RuleBoss(enable_playbook=True, rush_kickoff=True)
-        self.opp_mode = "rule_boss"
+        self.weights_cache: tuple[float, dict[str, float]] = (0.0, {})
+        self.opp_net: NumpyOppPolicy | None = None
+        self.opp_tag: str = ""
+
+        self.easy_boss = RuleBoss(enable_playbook=False, rush_kickoff=False, reaction_stride=3)
+        self.med_boss = RuleBoss(enable_playbook=False, rush_kickoff=False, reaction_stride=1)
+        self.hard_boss = RuleBoss(enable_playbook=True, rush_kickoff=True, reaction_stride=1)
+        self.active_boss = self.hard_boss
+        self.opp_mode = "hard"
         self.opp_tape = None
         self.opp_tape_broken = False
+
         self.action_space = spaces.Discrete(len(ACTION_TABLE))
         self.observation_space = spaces.Box(-5.0, 5.0, shape=(OBS_SIZE,), dtype=np.float32)
 
@@ -718,24 +758,32 @@ class WdbGymEnv(gym.Env):
         self.mirror = False
         self.prev_action = 0
 
-    def _pick_selfplay_opp(self) -> NumpyOppPolicy | None:
-        if self.selfplay_dir and os.path.isdir(self.selfplay_dir):
-            files = sorted(Path(self.selfplay_dir).glob("*.json"))
-            if files:
-                chosen = files[-1] if (len(files) == 1 or random.random() < 0.5) else random.choice(files)
-                p = str(chosen)
-                mt = os.path.getmtime(p)
-                cached = self.pool_cache.get(p)
-                if not cached or mt > cached[0]:
-                    self.pool_cache[p] = (mt, NumpyOppPolicy(p))
-                return self.pool_cache[p][1]
-        if self.selfplay_json and os.path.exists(self.selfplay_json):
-            mt = os.path.getmtime(self.selfplay_json)
-            if self.opp_net is None or mt > self.opp_mtime:
-                self.opp_net = NumpyOppPolicy(self.selfplay_json)
-                self.opp_mtime = mt
-            return self.opp_net
-        return None
+    def set_tier(self, tier: int) -> None:
+        self.tier = int(tier)
+
+    def _pick_pfsp_opp(self) -> tuple[NumpyOppPolicy | None, str]:
+        if not self.selfplay_dir or not os.path.isdir(self.selfplay_dir):
+            return None, ""
+        files = sorted(Path(self.selfplay_dir).glob("*.json"))
+        if not files:
+            return None, ""
+        weights_map: dict[str, float] = {}
+        if self.pool_weights_file and os.path.exists(self.pool_weights_file):
+            try:
+                mt = os.path.getmtime(self.pool_weights_file)
+                if mt > self.weights_cache[0]:
+                    self.weights_cache = (mt, json.loads(Path(self.pool_weights_file).read_text(encoding="utf-8")))
+                weights_map = self.weights_cache[1]
+            except Exception:
+                pass
+        w_list = [max(0.05, float(weights_map.get(f.name, 1.0))) for f in files]
+        chosen = random.choices(files, weights=w_list, k=1)[0]
+        p = str(chosen)
+        mt = os.path.getmtime(p)
+        cached = self.pool_cache.get(p)
+        if not cached or mt > cached[0]:
+            self.pool_cache[p] = (mt, NumpyOppPolicy(p))
+        return self.pool_cache[p][1], chosen.name
 
     def _rpc(self, payload: dict) -> dict:
         assert self.proc.stdin and self.proc.stdout
@@ -751,6 +799,8 @@ class WdbGymEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
+        if seed is not None:
+            random.seed(int(seed) ^ os.getpid())
         self.steps = 0
         self.prev_action = 0
         self.mirror = bool(random.getrandbits(1))
@@ -759,34 +809,41 @@ class WdbGymEnv(gym.Env):
         self.self_id = 0 if self.self_team == TEAM_RED else 1
         self.opp_id = 1 - self.self_id
 
-        self.rule_boss.reset()
+        self.easy_boss.reset()
+        self.med_boss.reset()
+        self.hard_boss.reset()
         self.opp_tape = None
         self.opp_tape_broken = False
+        self.opp_tag = ""
 
         if self.force_opp_mode:
-            self.opp_mode = self.force_opp_mode
-            if self.opp_mode == "tape" and SIM_TAPES:
-                self.opp_tape = random.choice(SIM_TAPES)
-        elif self.stage == 1:
-            self.opp_mode = "idle"
-        elif self.stage == 2:
-            if SIM_TAPES and random.random() < 0.40:
-                self.opp_mode = "tape"
-                self.opp_tape = random.choice(SIM_TAPES)
-            else:
-                self.opp_mode = "rule_boss"
+            mode = self.force_opp_mode
         else:
-            r = random.random()
-            sp = self._pick_selfplay_opp()
-            if sp is not None and r < 0.55:
-                self.opp_net = sp
-                self.opp_mode = "selfplay"
-            elif SIM_TAPES and r < 0.75:
-                self.opp_mode = "tape"
-                self.opp_tape = random.choice(SIM_TAPES)
-            else:
-                self.opp_mode = "rule_boss"
+            mix = TIER_MIXES.get(self.tier, TIER_MIXES[4])
+            modes, probs = zip(*mix)
+            mode = random.choices(modes, weights=probs, k=1)[0]
 
+        if mode == "selfplay":
+            sp, tag = self._pick_pfsp_opp()
+            if sp is not None:
+                self.opp_net = sp
+                self.opp_tag = tag
+            else:
+                mode = "hard"
+
+        if mode == "tape" and not SIM_TAPES:
+            mode = "hard"
+        if mode == "tape":
+            self.opp_tape = random.choice(SIM_TAPES)
+            self.active_boss = self.hard_boss
+        elif mode == "easy":
+            self.active_boss = self.easy_boss
+        elif mode == "medium":
+            self.active_boss = self.med_boss
+        else:
+            self.active_boss = self.hard_boss
+
+        self.opp_mode = mode
         res = self._rpc({
             "cmd": "reset",
             "players": [{"id": 0, "team": TEAM_RED}, {"id": 1, "team": TEAM_BLUE}],
@@ -808,13 +865,13 @@ class WdbGymEnv(gym.Env):
             opp_bits = 0
         elif self.opp_mode == "selfplay" and self.opp_net is not None:
             opp_obs = build_obs_py(self.state, self.opp_id, self.self_id, not self.mirror)
-            opp_raw = ACTION_TABLE[self.opp_net.act(opp_obs)]
+            opp_raw = self.opp_net.act_bits(opp_obs)
             opp_bits = mirror_bits(opp_raw) if (not self.mirror) else opp_raw
         elif self.opp_mode == "tape" and not self.opp_tape_broken and self.opp_tape is not None and (self.steps - 1) < len(self.opp_tape["canon"]):
             tape_raw = self.opp_tape["canon"][self.steps - 1]
             opp_bits = mirror_bits(tape_raw) if (self.opp_team == TEAM_RED) else tape_raw
         else:
-            opp_bits = self.rule_boss.act(self.state, self.opp_id, self.self_id, self.steps - 1)
+            opp_bits = self.active_boss.act(self.state, self.opp_id, self.self_id, self.steps - 1)
 
         res = self._rpc({
             "cmd": "step",
@@ -835,7 +892,12 @@ class WdbGymEnv(gym.Env):
         reward = self._compute_reward(prev_state, self.state, int(action), winner)
         terminated = winner is not None
         truncated = self.steps >= self.max_steps
-        return np.array(res["obs"], dtype=np.float32), reward, terminated, truncated, {}
+        info = {}
+        if terminated or truncated:
+            info["win"] = 1.0 if winner == self.self_team else (0.0 if winner == self.opp_team else None)
+            info["opp_mode"] = self.opp_mode
+            info["opp_tag"] = self.opp_tag
+        return np.array(res["obs"], dtype=np.float32), reward, terminated, truncated, info
 
     def _compute_reward(self, prev: dict, curr: dict, action: int, winner: int | None) -> float:
         r = 0.0
@@ -848,7 +910,7 @@ class WdbGymEnv(gym.Env):
         raw_bits = ACTION_TABLE[action]
 
         if not me_curr.get("alive") and me_prev.get("alive"):
-            r -= 2.0
+            r -= 2.5
         if winner == self.self_team:
             r += 5.0
         elif winner == self.opp_team and me_curr.get("alive"):
@@ -863,12 +925,12 @@ class WdbGymEnv(gym.Env):
 
             if me_curr.get("holdingBall"):
                 if not me_prev.get("holdingBall"):
-                    r += 0.15 if canon_vx >= -100.0 else 0.04
-                r += 0.05 * max(0.0, canon_vx / BALL_MAX_V)
+                    r += 0.12 if canon_vx >= -100.0 else 0.04
+                r += 0.03 * max(0.0, canon_vx / BALL_MAX_V)
                 if canon_bx < HALF_W and canon_vx > 50.0:
                     r += 0.01
             elif me_prev.get("holdingBall") and canon_vx > 180.0:
-                r += 0.50 * min(1.5, canon_vx / BALL_MAX_V)
+                r += 0.40 * min(1.5, canon_vx / BALL_MAX_V)
             else:
                 if canon_bx <= HALF_W + 30.0:
                     d_prev = math.hypot(
@@ -894,8 +956,6 @@ class WdbGymEnv(gym.Env):
         if canon_bx > HALF_W:
             r += 0.008 * max(0.0, canon_vx / BALL_MAX_V)
 
-        if action != self.prev_action:
-            r -= 0.001
         self.prev_action = action
         return float(r)
 

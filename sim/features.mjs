@@ -19,7 +19,7 @@ export const DOWN = 8;
 export const HEAVY = 16;
 export const GRAPPLE = 32;
 
-// 27 clean actions: [0, L, R] x [0, U, D] x [0, Heavy, Grapple]
+// 36 clean actions: slots 0..26 match legacy 27-action models; 27..35 unlock Heavy+Grapple!
 export const ACTION_TABLE = (() => {
   const out = [];
   for (const h of [0, LEFT, RIGHT]) {
@@ -29,6 +29,11 @@ export const ACTION_TABLE = (() => {
       }
     }
   }
+  for (const h of [0, LEFT, RIGHT]) {
+    for (const v of [0, UP, DOWN]) {
+      out.push(h | v | HEAVY | GRAPPLE);
+    }
+  }
   return out;
 })();
 
@@ -36,10 +41,9 @@ const BIT_TO_IDX = new Map(ACTION_TABLE.map((b, i) => [b, i]));
 
 export function bitsToActionIndex(bits) {
   let b = bits & 63;
-  // Clean conflicting L+R or U+D or simultaneous Heavy+Grapple from human replays
-  if ((b & (LEFT | RIGHT)) === (LEFT | RIGHT)) b &= ~(LEFT | RIGHT);
+  // Match bonk-core priority when L+R held simultaneously (LEFT wins), clean U+D, KEEP Heavy+Grapple!
+  if ((b & (LEFT | RIGHT)) === (LEFT | RIGHT)) b = (b & ~(LEFT | RIGHT)) | LEFT;
   if ((b & (UP | DOWN)) === (UP | DOWN)) b &= ~(UP | DOWN);
-  if ((b & (HEAVY | GRAPPLE)) === (HEAVY | GRAPPLE)) b &= ~HEAVY;
   return BIT_TO_IDX.get(b) ?? 0;
 }
 
