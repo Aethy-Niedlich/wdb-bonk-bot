@@ -41,7 +41,6 @@ const BIT_TO_IDX = new Map(ACTION_TABLE.map((b, i) => [b, i]));
 
 export function bitsToActionIndex(bits) {
   let b = bits & 63;
-  // Match bonk-core priority when L+R held simultaneously (LEFT wins), clean U+D, KEEP Heavy+Grapple!
   if ((b & (LEFT | RIGHT)) === (LEFT | RIGHT)) b = (b & ~(LEFT | RIGHT)) | LEFT;
   if ((b & (UP | DOWN)) === (UP | DOWN)) b &= ~(UP | DOWN);
   return BIT_TO_IDX.get(b) ?? 0;
