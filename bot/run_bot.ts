@@ -9,8 +9,9 @@ import { WdbPolicy } from './policy.js';
 
 const POLICY_PATH = process.env.WDB_MODEL ?? 'models/wdb.policy.json';
 const ROOM_URL = process.env.BONK_ROOM_URL;
-const LAG_FRAMES = 2;
-const KEEP_HISTORY = 45;
+const LAG_FRAMES = Number(process.env.WDB_LAG ?? '4');
+const WANT_TEAM = (process.env.BONK_TEAM ?? 'blue').toLowerCase() === 'red' ? TEAM_RED : TEAM_BLUE;
+const KEEP_HISTORY = 360;
 
 const policy = WdbPolicy.fromFile(POLICY_PATH);
 const engine = new WdbEngine();
@@ -33,20 +34,11 @@ async function connect(): Promise<BonkRoom> {
         await new Promise((r) => setTimeout(r, 1200));
       }
     }
-    throw new Error('unreachable');
   }
-  if (auth.type !== 'registered') {
-    throw new Error('Creating a room requires BONK_USER & BONK_PASS, or set BONK_ROOM_URL to join yours.');
-  }
+  if (auth.type !== 'registered') throw new Error('Set BONK_ROOM_URL to join your room.');
   const room = await createRoom({
     auth,
-    desiredState: {
-      roomName: 'WDB Practice Bot',
-      password: process.env.BONK_ROOM_PASS ?? 'wdb123',
-      maxPlayers: 4,
-      mode: 'sp',
-      rounds: 5,
-    },
+    desiredState: { roomName: 'WDB Practice Bot', password: process.env.BONK_ROOM_PASS ?? 'wdb123', maxPlayers: 4, mode: 'sp', rounds: 5 },
     hidden: true,
   });
   console.log('Room link:', room.shareLink);
@@ -63,14 +55,19 @@ async function main() {
   let lastDecisionFrame = -999;
   let lastSentBits = 0;
   let prevFtu = 90;
-  let winLimit = 3;
   let heldActions: Record<string, number> = {};
   let inputLog = new Map<number, Record<string, number>>();
   let history = new Map<number, { rawState: unknown; held: Record<string, number>; ftu: number }>();
-  let seenOppLog = false;
-      let meSentLogs = 0;
-      let rolledBackState: any = null;
+  let seenInputs = new Map<number, string[]>();
+  let rolledBackState: WdbState | null = null;
   let loop: NodeJS.Timeout | null = null;
+
+  // Sync telemetry
+  let rbCount = 0;
+  let rbMiss = 0;
+  let oppDiffSum = 0;
+  let oppDiffN = 0;
+  let lastSyncLog = 0;
 
   const stopMatch = (reason?: string) => {
     if (active && reason) console.log('[bot] match stopped:', reason);
@@ -81,7 +78,7 @@ async function main() {
 
   if (room.state.myId !== null) {
     const me = room.state.players.get(room.state.myId);
-    if (me && me.team !== TEAM_BLUE && me.team !== TEAM_RED) room.joinTeam(TEAM_BLUE);
+    if (me && me.team !== WANT_TEAM) room.joinTeam(WANT_TEAM);
   }
 
   const stepOneFrame = (f: number): WdbState => {
@@ -101,34 +98,42 @@ async function main() {
     return res.state;
   };
 
-  const queueInput = (playerId: number, bits: number, f: number, src?: string) => {
+  const queueInput = (playerId: number, bits: number, f: number, seq = -1, src?: string) => {
     if (!active) return;
-    if (src && playerId !== room.state.myId) {
-      if (!seenOppLog) seenOppLog = true;
-      console.log(`[opp-${src}]`, { bits, f, simFrame, diff: f - simFrame });
+    // Deduplicate same packet arriving from both WebRTC peer-input and Socket.IO pkt7!
+    if (src) {
+      const key = `${bits}:${f & 65535}:${seq & 255}`;
+      const list = seenInputs.get(playerId) ?? [];
+      if (list.includes(key)) return;
+      list.push(key);
+      if (list.length > 96) list.shift();
+      seenInputs.set(playerId, list);
+      if (playerId !== room.state.myId) {
+        oppDiffSum += (f - simFrame);
+        oppDiffN++;
+      }
     }
+
     let bucket = inputLog.get(f);
     if (!bucket) { bucket = {}; inputLog.set(f, bucket); }
     bucket[String(playerId)] = bits;
 
-    // Rollback & replay if an opponent packet arrived for a frame we already stepped
-    if (f < simFrame && history.has(f)) {
-          console.log('[rollback]', { f, simFrame, lag: simFrame - f });
-          const snap = history.get(f)!;
-          engine.setRawState(snap.rawState);
-          (engine as any).lastBits = [];
-          heldActions = { ...snap.held };
-          prevFtu = snap.ftu;
-          const target = simFrame;
-          rolledBackState = null;
-          for (let t = f; t < target; t++) {
-            if (t > f && rolledBackState) prevFtu = rolledBackState.ftu;
-            rolledBackState = stepOneFrame(t);
-          }
-        } else if (f < simFrame) {
-          console.log('[rollback-miss]', { f, simFrame, lag: simFrame - f });
-        } else if (f < simFrame) {
-      heldActions[String(playerId)] = bits;
+    if (f < simFrame) {
+      if (history.has(f)) {
+        rbCount++;
+        const snap = history.get(f)!;
+        engine.setRawState(snap.rawState);
+        heldActions = { ...snap.held };
+        prevFtu = snap.ftu;
+        rolledBackState = null;
+        for (let t = f; t < simFrame; t++) {
+          if (t > f && rolledBackState) prevFtu = rolledBackState.ftu;
+          rolledBackState = stepOneFrame(t);
+        }
+      } else {
+        rbMiss++;
+        heldActions[String(playerId)] = bits;
+      }
     }
   };
 
@@ -138,7 +143,7 @@ async function main() {
     if (!parsed) return;
     const nowF = Math.floor((Date.now() - startedAtMs) * 30 / 1000);
     const f = Math.max(0, parsed.f + Math.round((nowF - parsed.f) / 65536) * 65536);
-    queueInput(ev.playerId, parsed.i, f, 'webrtc');
+    queueInput(ev.playerId, parsed.i, f, parsed.c ?? 0, 'webrtc');
   });
 
   room.on('raw-packet', (pkt: unknown) => {
@@ -146,10 +151,8 @@ async function main() {
     if (!p || p.type !== 'UNKNOWN' || !Array.isArray(p.raw)) return;
     const [id, playerId, data] = p.raw;
     if (id === 7 && typeof playerId === 'number' && playerId !== room.state.myId && data && typeof (data as { i?: number; f?: number }).i === 'number') {
-      const d = data as { i: number; f: number };
-      queueInput(playerId, d.i, d.f, 'pkt7');
-    } else if (id !== 1 && id !== 7) {
-      console.log('[raw-other]', p.raw);
+      const d = data as { i: number; f: number; c?: number };
+      queueInput(playerId, d.i, d.f, d.c ?? 0, 'pkt7');
     }
   });
 
@@ -175,32 +178,23 @@ async function main() {
 
     let decodedIS: unknown = null;
     if (pkt?.is) {
-      try {
-        decodedIS = decodeInitialState(pkt.is);
-        console.log('[bot] decoded live GAME_START initialState (zero-desync)');
-      } catch (err) {
-        console.warn('[bot] decodeInitialState fallback:', err);
-      }
+      try { decodedIS = decodeInitialState(pkt.is); } catch (err) { console.warn('[bot] decodeInitialState fallback:', err); }
     }
-    const initState = engine.reset(lineup, 0, {
-      initialState: decodedIS ?? undefined,
-      gs: pkt?.gs as Record<string, unknown>,
-    });
-
-    const gs = pkt?.gs as { wl?: number } | undefined;
-    winLimit = typeof gs?.wl === 'number' && gs.wl > 0 ? gs.wl : 3;
+    const initState = engine.reset(lineup, 0, { initialState: decodedIS ?? undefined, gs: pkt?.gs as Record<string, unknown> });
 
     simFrame = 0;
     lastDecisionFrame = -999;
-    lastSentBits = -1;
+    lastSentBits = 0;
     prevFtu = initState.ftu;
     heldActions = {};
     inputLog = new Map();
+    seenInputs = new Map();
+    rolledBackState = null;
+    rbCount = 0; rbMiss = 0; oppDiffSum = 0; oppDiffN = 0; lastSyncLog = 0;
     history = new Map([[0, { rawState: engine.getRawState(), held: {}, ftu: initState.ftu }]]);
-    seenOppLog = false;
     active = true;
 
-    console.log('[bot] match started', { me, opp, winLimit, ftu: initState.ftu });
+    console.log('[bot] match started', { me, opp, lagFrames: LAG_FRAMES, ftu: initState.ftu });
 
     loop = setInterval(() => {
       if (!active) return;
@@ -208,21 +202,12 @@ async function main() {
       const targetFrame = Math.max(0, nowFrame - LAG_FRAMES);
       let latestState: WdbState = engine.getState();
 
-      if (rolledBackState) {
-          latestState = rolledBackState;
-          rolledBackState = null;
-        }
-        while (simFrame < targetFrame) {
+      if (rolledBackState) { latestState = rolledBackState; rolledBackState = null; }
+      while (simFrame < targetFrame) {
         latestState = stepOneFrame(simFrame);
         simFrame++;
-
-        const sc = latestState.scores ?? [];
-        const maxScore = Math.max(Number(sc[TEAM_RED] ?? 0), Number(sc[TEAM_BLUE] ?? 0));
-        if (prevFtu <= 0 && latestState.ftu > 0) {
-          if (maxScore >= winLimit) {
-            stopMatch(`win limit reached (${maxScore}/${winLimit})`);
-            return;
-          }
+        if (prevFtu <= 0 && latestState.ftu > 0 && lastSentBits !== 0) {
+          room.sendInput(0); lastSentBits = 0;
         }
         prevFtu = latestState.ftu;
       }
@@ -238,40 +223,29 @@ async function main() {
           bits = mirror ? mirrorBits(rawBits) : rawBits;
         }
         if (bits !== lastSentBits) {
-        lastSentBits = bits;
-        const sent = room.sendInput(bits);
-        if (meSentLogs < 5) {
-          meSentLogs++;
-          console.log('[me-sent]', { bits, f: sent.f, nowFrame, simFrame });
+          lastSentBits = bits;
+          const sent = room.sendInput(bits);
+          queueInput(me.id, bits, sent.f);
         }
-        queueInput(me.id, bits, sent.f);
-      }
-        if (simFrame % 30 === 0) {
+        if (simFrame - lastSyncLog >= 150) {
+          lastSyncLog = simFrame;
           const o = latestState.discs[String(opp.id)];
-          const fmt = (p?: { x: number; y: number; alive: boolean }) =>
-            p?.alive ? `(${Math.round(p.x)},${Math.round(p.y)})` : 'DEAD';
-          console.log(
-            `[f=${simFrame}] me=${fmt(d)} opp=${fmt(o)}`,
-            `ball=(${Math.round(latestState.ball.x)},${Math.round(latestState.ball.y)})`,
-            `hold=${!!d?.holdingBall} bits=${bits}`,
-          );
+          const avgDiff = oppDiffN ? (oppDiffSum / oppDiffN).toFixed(1) : 'n/a';
+          const fmt = (p?: { x: number; y: number; alive: boolean }) => p?.alive ? `(${Math.round(p.x)},${Math.round(p.y)})` : 'DEAD';
+          console.log(`[f=${simFrame} sync] me=${fmt(d)} opp=${fmt(o)} ball=(${Math.round(latestState.ball.x)},${Math.round(latestState.ball.y)}) | rb=${rbCount} miss=${rbMiss} oppDiff=${avgDiff}f`);
+          rbCount = 0; rbMiss = 0; oppDiffSum = 0; oppDiffN = 0;
         }
       }
     }, 33);
   });
 
   room.on('game-end', () => stopMatch('game-end'));
-  room.on('ready-change', () => stopMatch('ready-change (back in lobby)'));
+  room.on('ready-change', () => stopMatch('ready-change'));
   room.on('all-ready-reset', () => stopMatch('all-ready-reset'));
   room.on('map-switch', () => stopMatch('map-switch'));
   room.on('gamemode-change', () => stopMatch('gamemode-change'));
-  room.on('change-rounds', () => stopMatch('change-rounds'));
-  room.on('teamlock-toggle', () => stopMatch('teamlock-toggle'));
   room.on('host-leave', () => stopMatch('host-leave'));
   room.on('room-dead', (r) => stopMatch(`room-dead: ${String(r)}`));
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+main().catch((err) => { console.error(err); process.exit(1); });

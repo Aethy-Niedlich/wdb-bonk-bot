@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { bonk, findBallIdx, PPM, WdbEngine } from '../sim/wdb_engine.mjs';
 import {
-  buildObs, bitsToActionIndex, mirrorBits, ACTION_TABLE,
+  OBS_SIZE, buildObs, bitsToActionIndex, mirrorBits, ACTION_TABLE,
   TEAM_RED, TEAM_BLUE, LEFT, RIGHT, UP, DOWN, HEAVY, GRAPPLE,
 } from '../sim/features.mjs';
 
@@ -229,7 +229,8 @@ if (fs.existsSync(REPLAY_DIR)) {
             if (dist < bestDist) { bestDist = dist; oppId = j; }
           }
           pushSample(ws, slot, oppId, d.team === TEAM_RED, act.bits);
-          replayFrames++;
+          pushSample(ws, slot, oppId, d.team === TEAM_RED, act.bits);
+          replayFrames += 2;
         }
       }
       s = bonk.Physics.prototype.step.call(bonk.Physics, s, held, replay.adminInputs?.[t] || null, 30, replay.gameSettings, 1);
@@ -245,7 +246,7 @@ if (fs.existsSync('data/kickoff_tapes.json')) {
   let kickoffFrames = 0;
   for (const tape of tapes) {
     if (!Array.isArray(tape.canon) || !tape.canon.length) continue;
-    const reps = tape.canon.length <= 350 ? 2 : 1;
+    const reps = 1;
     for (let rep = 0; rep < reps; rep++) {
       let ws = kEngine.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], 1, { skipCountdown: true });
       ws = ws?.state?.ball ? ws.state : (ws?.ball ? ws : kEngine.getState());
@@ -263,12 +264,12 @@ if (fs.existsSync('data/kickoff_tapes.json')) {
 }
 
 const n = actList.length;
-const obsBuf = Buffer.allocUnsafe(n * 30 * 4);
+const obsBuf = Buffer.allocUnsafe(n * OBS_SIZE * 4);
 const actBuf = Buffer.allocUnsafe(n * 4);
 let idleN = 0, grapN = 0, heavyN = 0;
 for (let i = 0; i < n; i++) {
   const o = obsList[i];
-  for (let j = 0; j < 30; j++) obsBuf.writeFloatLE(o[j], (i * 30 + j) * 4);
+  for (let j = 0; j < OBS_SIZE; j++) obsBuf.writeFloatLE(o[j], (i * OBS_SIZE + j) * 4);
   actBuf.writeInt32LE(actList[i], i * 4);
   const bits = ACTION_TABLE[actList[i]];
   if (bits === 0) idleN++;

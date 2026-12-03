@@ -114,11 +114,25 @@ export class WdbEngine {
   }
 
   getRawState() {
-    return structuredClone(this.state);
+    return {
+      state: structuredClone(this.state),
+      frame: this.frame,
+      winner: this.winner,
+      lastBits: { ...this.lastBits },
+    };
   }
 
-  setRawState(rawState) {
-    this.state = structuredClone(rawState);
+  setRawState(raw) {
+    if (raw && typeof raw === 'object' && 'state' in raw) {
+      this.state = structuredClone(raw.state);
+      this.frame = raw.frame ?? 0;
+      this.winner = raw.winner ?? null;
+      this.lastBits = { ...(raw.lastBits ?? {}) };
+    } else {
+      this.state = structuredClone(raw);
+      this.winner = null;
+      this.lastBits = {};
+    }
     this.ballIdx = findBallIdx(this.state);
   }
 
@@ -159,7 +173,7 @@ export class WdbEngine {
         ? { x: bb.p[0] * PPM, y: bb.p[1] * PPM, xv: bb.lv[0] * PPM, yv: bb.lv[1] * PPM }
         : { x: 365, y: 250, xv: 0, yv: 0 },
       discs,
-      ftu: Math.max(0, s?.ftu ?? 0),
+      ftu: s?.ftu ?? 0,
       fte: s?.fte ?? -1,
       scores: Array.isArray(s?.scores) ? s.scores.slice() : [],
     };
