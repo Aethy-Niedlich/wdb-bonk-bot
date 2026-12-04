@@ -1,20 +1,105 @@
 import 'dotenv/config';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import type { Duplex } from 'node:stream';
 import {
   createRoom, joinRoom, decodeInitialState, parseInputFrame,
   TEAM_BLUE, TEAM_RED, type BonkRoom,
 } from 'bonktools';
 import { WdbEngine } from '../sim/wdb_engine.mjs';
-import { ACTION_TABLE, buildObs, mirrorBits, type WdbState } from './features.js';
+import { ACTION_TABLE, buildObs, mirrorBits, type DiscState, type WdbState } from './features.js';
 import { WdbPolicy } from './policy.js';
 
 const POLICY_PATH = process.env.WDB_MODEL ?? 'models/wdb.policy.json';
 const ROOM_URL = process.env.BONK_ROOM_URL;
-const LAG_FRAMES = Number(process.env.WDB_LAG ?? '4');
+const LAG_FRAMES = Number(process.env.WDB_LAG ?? '3');
 const WANT_TEAM = (process.env.BONK_TEAM ?? 'blue').toLowerCase() === 'red' ? TEAM_RED : TEAM_BLUE;
+const RELAY_PORT = Number(process.env.WDB_RELAY_PORT ?? '0');
+const RELAY_KEY = process.env.WDB_RELAY_KEY ?? '';
 const KEEP_HISTORY = 360;
 
 const policy = WdbPolicy.fromFile(POLICY_PATH);
 const engine = new WdbEngine();
+
+type RopePt = [number, number] | null;
+type RelayDiscTuple = [number, number, number, number, number, number, number, RopePt?];
+interface RelayPkt {
+  ball: [number, number, number, number];
+  discs: RelayDiscTuple[];
+}
+
+function startRelayWs(port: number, secretKey: string, onPacket: (pkt: RelayPkt) => void): void {
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('WDB Relay OK');
+  });
+  srv.on('upgrade', (req: http.IncomingMessage, socket: Duplex) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (secretKey && url.searchParams.get('key') !== secretKey) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const key = req.headers['sec-websocket-key'];
+    if (typeof key !== 'string') { socket.destroy(); return; }
+    const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    console.log('[relay] Chrome userscript connected!');
+
+    let buf: Buffer = Buffer.alloc(0);
+    let fragChunks: Buffer[] = [];
+    socket.on('data', (chunk: Buffer) => {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      while (buf.length >= 2) {
+        const b0 = buf[0]!, b1 = buf[1]!;
+        const fin = (b0 & 0x80) !== 0;
+        const op = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let len = b1 & 0x7f;
+        let off = 2;
+        if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) { if (buf.length < 10) break; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+        const need = off + (masked ? 4 : 0) + len;
+        if (buf.length < need) break;
+        const payload = Buffer.allocUnsafe(len);
+        if (masked) {
+          const m = [buf[off]!, buf[off + 1]!, buf[off + 2]!, buf[off + 3]!];
+          off += 4;
+          for (let i = 0; i < len; i++) payload[i] = buf[off + i]! ^ m[i & 3]!;
+        } else {
+          buf.copy(payload, 0, off, off + len);
+        }
+        buf = buf.subarray(need);
+        if (op === 0x8) { socket.end(); return; }
+        if (op === 0x9) {
+          const pong = Buffer.alloc(2 + payload.length);
+          pong[0] = 0x8a; pong[1] = payload.length;
+          payload.copy(pong, 2);
+          socket.write(pong);
+          continue;
+        }
+        if (op === 0x1 || op === 0x0) {
+          fragChunks.push(payload);
+          if (fin) {
+            const msg = Buffer.concat(fragChunks).toString('utf8');
+            fragChunks = [];
+            try {
+              const parsed = JSON.parse(msg) as RelayPkt;
+              if (parsed && Array.isArray(parsed.ball) && Array.isArray(parsed.discs)) onPacket(parsed);
+            } catch { /* ignore bad frame */ }
+          }
+        }
+      }
+    });
+    socket.on('close', () => console.log('[relay] Chrome userscript disconnected.'));
+    socket.on('error', () => {});
+  });
+  srv.listen(port, '127.0.0.1', () => {
+    console.log(`[relay] listening on ws://127.0.0.1:${port}`);
+  });
+}
 
 async function connect(): Promise<BonkRoom> {
   const user = process.env.BONK_USER;
@@ -46,6 +131,121 @@ async function connect(): Promise<BonkRoom> {
 }
 
 async function main() {
+  const relay: {
+    lastPkt: RelayPkt | null;
+    lastAt: number;
+    lastStamAt: number;
+    lastInferAt: number;
+    blueStam: number;
+    redStam: number;
+    blueMinMass: number;
+    redMinMass: number;
+    prevBallAtSpawn: boolean;
+    ticks: number;
+    driftSum: number;
+    driftN: number;
+    onTick: (() => void) | null;
+  } = {
+    lastPkt: null, lastAt: 0, lastStamAt: 0, lastInferAt: 0,
+    blueStam: 1000, redStam: 1000, blueMinMass: Infinity, redMinMass: Infinity,
+    prevBallAtSpawn: false, ticks: 0, driftSum: 0, driftN: 0, onTick: null,
+  };
+
+  if (RELAY_PORT > 0) {
+    startRelayWs(RELAY_PORT, RELAY_KEY, (pkt) => {
+      const now = Date.now();
+      const gapMs = now - relay.lastAt;
+      const [bx, by, bvx, bvy] = pkt.ball;
+      const ballMoving = Math.hypot(bvx, bvy) > 1.5;
+      const nearCenter = Math.hypot(bx - 365, by - 445) < 2.0 && !ballMoving;
+      const blue = pkt.discs.find((d) => d[0] < 365) ?? null;
+      const red = pkt.discs.find((d) => d[0] > 365) ?? null;
+
+      if (gapMs > 450 || (nearCenter && !relay.prevBallAtSpawn && (!blue || Math.hypot(blue[2], blue[3]) < 1.5) && (!red || Math.hypot(red[2], red[3]) < 1.5))) {
+        relay.blueStam = 1000;
+        relay.redStam = 1000;
+        relay.lastStamAt = now;
+      }
+      relay.prevBallAtSpawn = nearCenter;
+
+      if (blue && blue[6] > 0.5 && blue[6] < relay.blueMinMass) relay.blueMinMass = blue[6];
+      if (red && red[6] > 0.5 && red[6] < relay.redMinMass) relay.redMinMass = red[6];
+
+      // Step stamina at true ~30Hz (ignoring Chrome rollback bursts!)
+      if (now - relay.lastStamAt >= 28) {
+        relay.lastStamAt = now;
+        if (blue) {
+          if (blue[5]) { relay.blueStam = Math.max(0, relay.blueStam - 4); if (relay.blueStam < 500) relay.blueStam = 0; }
+          else { relay.blueStam = Math.min(1000, relay.blueStam + 3); }
+        } else {
+          relay.blueStam = 1000;
+        }
+        if (red) {
+          if (red[5]) { relay.redStam = Math.max(0, relay.redStam - 4); if (relay.redStam < 500) relay.redStam = 0; }
+          else { relay.redStam = Math.min(1000, relay.redStam + 3); }
+        } else {
+          relay.redStam = 1000;
+        }
+      }
+
+      relay.lastPkt = pkt;
+      relay.lastAt = now;
+      relay.ticks++;
+      if (relay.onTick && (now - relay.lastInferAt >= 22)) {
+        relay.lastInferAt = now;
+        relay.onTick();
+      }
+    });
+  }
+
+  const applyRelay = (simState: WdbState, meId: number, oppId: number, meTeam: number): { state: WdbState; live: boolean } => {
+    const pkt = relay.lastPkt;
+    if (!pkt || Date.now() - relay.lastAt > 250) return { state: simState, live: false };
+    const [bx, by, bvx, bvy] = pkt.ball;
+    const blue = pkt.discs.find((d) => d[0] < 365) ?? null;
+    const red = pkt.discs.find((d) => d[0] > 365) ?? null;
+
+    if ((simState.ftu ?? 0) < 0 && simState.discs[String(meId)]?.alive) {
+      relay.driftSum += Math.hypot(simState.ball.x - bx, simState.ball.y - by);
+      relay.driftN++;
+    }
+
+    const mkDisc = (raw: RelayDiscTuple | null, team: number, stam: number, minM: number, fb?: DiscState): DiscState => {
+      if (!raw) {
+        return {
+          ...(fb ?? {}),
+          x: team === TEAM_BLUE ? 265 : 465, y: 463, xv: 0, yv: 0,
+          team, alive: false, heavy: false, stamina: 1000, grappleMs: 5000, onFloor: false, holdingBall: false, rope: null,
+        } as DiscState;
+      }
+      const [x, y, xv, yv, holdBall, , mass, ropePt] = raw;
+      const heavy = minM < Infinity && mass > 0.5 ? mass > minM * 1.08 : (fb?.heavy ?? false);
+      return {
+        ...(fb ?? {}),
+        x, y, xv, yv, team, alive: true, heavy,
+        stamina: stam, grappleMs: (stam / 1000) * 5000,
+        onFloor: y >= 446 && Math.abs(yv) < 25,
+        holdingBall: !!holdBall,
+        rope: ropePt ?? null,
+      } as DiscState;
+    };
+
+    const meIsBlue = meTeam === TEAM_BLUE;
+    const discs: Record<string, DiscState> = {
+      ...simState.discs,
+      [String(meId)]: mkDisc(meIsBlue ? blue : red, meTeam, meIsBlue ? relay.blueStam : relay.redStam, meIsBlue ? relay.blueMinMass : relay.redMinMass, simState.discs[String(meId)]),
+      [String(oppId)]: mkDisc(meIsBlue ? red : blue, meIsBlue ? TEAM_RED : TEAM_BLUE, meIsBlue ? relay.redStam : relay.blueStam, meIsBlue ? relay.redMinMass : relay.blueMinMass, simState.discs[String(oppId)]),
+    };
+    const anyMoving = Math.hypot(bvx, bvy) > 1.5
+      || (blue !== null && Math.hypot(blue[2], blue[3]) > 1.5)
+      || (red !== null && Math.hypot(red[2], red[3]) > 1.5);
+    const ftu = ((simState.ftu ?? 0) < 0 || anyMoving) ? -1 : simState.ftu;
+    return {
+      state: { ...simState, ball: { x: bx, y: by, xv: bvx, yv: bvy }, discs, ftu },
+      live: true,
+    };
+  };
+
   const room = await connect();
   room.enableAntiAfk();
 
@@ -60,9 +260,9 @@ async function main() {
   let history = new Map<number, { rawState: unknown; held: Record<string, number>; ftu: number }>();
   let seenInputs = new Map<number, string[]>();
   let rolledBackState: WdbState | null = null;
+  let latestSimState: WdbState = engine.getState();
   let loop: NodeJS.Timeout | null = null;
 
-  // Sync telemetry
   let rbCount = 0;
   let rbMiss = 0;
   let oppDiffSum = 0;
@@ -72,6 +272,7 @@ async function main() {
   const stopMatch = (reason?: string) => {
     if (active && reason) console.log('[bot] match stopped:', reason);
     active = false;
+    relay.onTick = null;
     if (loop) { clearInterval(loop); loop = null; }
     if (lastSentBits !== 0) { room.sendInput(0); lastSentBits = 0; }
   };
@@ -100,7 +301,6 @@ async function main() {
 
   const queueInput = (playerId: number, bits: number, f: number, seq = -1, src?: string) => {
     if (!active) return;
-    // Deduplicate same packet arriving from both WebRTC peer-input and Socket.IO pkt7!
     if (src) {
       const key = `${bits}:${f & 65535}:${seq & 255}`;
       const list = seenInputs.get(playerId) ?? [];
@@ -190,50 +390,68 @@ async function main() {
     inputLog = new Map();
     seenInputs = new Map();
     rolledBackState = null;
+    latestSimState = initState;
     rbCount = 0; rbMiss = 0; oppDiffSum = 0; oppDiffN = 0; lastSyncLog = 0;
+    relay.blueStam = 1000; relay.redStam = 1000; relay.prevBallAtSpawn = false;
+    relay.ticks = 0; relay.driftSum = 0; relay.driftN = 0;
     history = new Map([[0, { rawState: engine.getRawState(), held: {}, ftu: initState.ftu }]]);
     active = true;
 
-    console.log('[bot] match started', { me, opp, lagFrames: LAG_FRAMES, ftu: initState.ftu });
+    const decide = (simSt: WdbState): { state: WdbState; live: boolean } => {
+      const ov = applyRelay(simSt, me.id, opp.id, me.team);
+      const useState = ov.state;
+      const d = useState.discs[String(me.id)];
+      let bits = 0;
+      if (d && d.alive && (useState.ftu ?? 0) < 0) {
+        const mirror = me.team === TEAM_RED;
+        const obs = buildObs(useState, me.id, opp.id, mirror, lastSentBits);
+        const rawBits = ACTION_TABLE[policy.act(obs)] ?? 0;
+        bits = mirror ? mirrorBits(rawBits) : rawBits;
+      }
+      if (bits !== lastSentBits) {
+        lastSentBits = bits;
+        const sent = room.sendInput(bits);
+        queueInput(me.id, bits, sent.f);
+      }
+      return ov;
+    };
+
+    relay.onTick = () => {
+      if (!active) return;
+      decide(latestSimState);
+    };
+
+    console.log('[bot] match started', { me, opp, lagFrames: LAG_FRAMES, ftu: initState.ftu, relay: RELAY_PORT > 0 });
 
     loop = setInterval(() => {
       if (!active) return;
       const nowFrame = Math.floor((Date.now() - startedAtMs) * 30 / 1000);
       const targetFrame = Math.max(0, nowFrame - LAG_FRAMES);
-      let latestState: WdbState = engine.getState();
-
-      if (rolledBackState) { latestState = rolledBackState; rolledBackState = null; }
+      if (rolledBackState) { latestSimState = rolledBackState; rolledBackState = null; }
       while (simFrame < targetFrame) {
-        latestState = stepOneFrame(simFrame);
+        latestSimState = stepOneFrame(simFrame);
         simFrame++;
-        if (prevFtu <= 0 && latestState.ftu > 0 && lastSentBits !== 0) {
+        if (prevFtu <= 0 && latestSimState.ftu > 0 && lastSentBits !== 0) {
           room.sendInput(0); lastSentBits = 0;
         }
-        prevFtu = latestState.ftu;
+        prevFtu = latestSimState.ftu;
       }
 
       if (simFrame > lastDecisionFrame) {
         lastDecisionFrame = simFrame;
-        const d = latestState.discs[String(me.id)];
-        let bits = 0;
-        if (d && d.alive && latestState.ftu < 0) {
-          const mirror = me.team === TEAM_RED;
-          const obs = buildObs(latestState, me.id, opp.id, mirror);
-          const rawBits = ACTION_TABLE[policy.act(obs)] ?? 0;
-          bits = mirror ? mirrorBits(rawBits) : rawBits;
-        }
-        if (bits !== lastSentBits) {
-          lastSentBits = bits;
-          const sent = room.sendInput(bits);
-          queueInput(me.id, bits, sent.f);
-        }
+        const ov = decide(latestSimState);
         if (simFrame - lastSyncLog >= 150) {
           lastSyncLog = simFrame;
-          const o = latestState.discs[String(opp.id)];
+          const st = ov.state;
+          const d = st.discs[String(me.id)];
+          const o = st.discs[String(opp.id)];
           const avgDiff = oppDiffN ? (oppDiffSum / oppDiffN).toFixed(1) : 'n/a';
+          const avgDrift = relay.driftN ? (relay.driftSum / relay.driftN).toFixed(1) : '0.0';
           const fmt = (p?: { x: number; y: number; alive: boolean }) => p?.alive ? `(${Math.round(p.x)},${Math.round(p.y)})` : 'DEAD';
-          console.log(`[f=${simFrame} sync] me=${fmt(d)} opp=${fmt(o)} ball=(${Math.round(latestState.ball.x)},${Math.round(latestState.ball.y)}) | rb=${rbCount} miss=${rbMiss} oppDiff=${avgDiff}f`);
+          const rStr = ov.live ? `LIVE(${relay.ticks}f,drift=${avgDrift}px)` : (RELAY_PORT > 0 ? 'WAIT' : 'OFF');
+          console.log(`[f=${simFrame} sync] me=${fmt(d)} opp=${fmt(o)} ball=(${Math.round(st.ball.x)},${Math.round(st.ball.y)}) | rb=${rbCount} miss=${rbMiss} oppDiff=${avgDiff}f | relay=${rStr}`);
           rbCount = 0; rbMiss = 0; oppDiffSum = 0; oppDiffN = 0;
+          relay.ticks = 0; relay.driftSum = 0; relay.driftN = 0;
         }
       }
     }, 33);

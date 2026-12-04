@@ -38,9 +38,10 @@ def sync_kaggle_out(out_model: str) -> None:
     dst.mkdir(parents=True, exist_ok=True)
     for src in [
         out_model, "models/wdb.policy.json", "models/train_state.json",
-        "data/kickoff_tapes.json", "models/wdb_bc.zip",
-        "sim/features.mjs", "train/wdb_turbo_env.py", "train/turbo_bridge.mjs",
-        "train/pretrain_bc.py", "train/train_ppo.py", "models/selfplay_pool/boss_v1.json",
+        "sim/features.mjs", "sim/wdb_engine.mjs",
+        "train/wdb_turbo_env.py", "train/turbo_bridge.mjs",
+        "train/warmstart_run5.py", "train/train_ppo.py",
+        "models/selfplay_pool/boss_v1.json", "models/selfplay_pool/boss_v2_run4.json",
     ]:
         p = Path(src)
         if p.exists():
@@ -78,10 +79,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--k", type=int, default=16)
-    ap.add_argument("--steps", type=int, default=12_000_000)
+    ap.add_argument("--steps", type=int, default=10_000_000)
     ap.add_argument("--chunk", type=int, default=245_760)
-    ap.add_argument("--resume", type=str, default="models/wdb_bc.zip")
-    ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--resume", type=str, default="models/wdb_r5_init.zip")
+    ap.add_argument("--lr", type=float, default=1.2e-4)
+    ap.add_argument("--start-tier", type=int, default=3)
     ap.add_argument("--out", type=str, default="models/wdb_ppo.zip")
     args = ap.parse_args()
 
@@ -93,25 +95,25 @@ def main():
     TIERS = {
         0: (0.85, 120,   450_000, 0.0080),
         1: (0.75, 150,   750_000, 0.0060),
-        2: (0.65, 180, 1_400_000, 0.0050),
-        3: (0.58, 180, 2_200_000, 0.0040),
+        2: (0.65, 180, 1_200_000, 0.0055),
+        3: (0.58, 200, 1_500_000, 0.0050),
         4: (1.01, 200, 999_999_999, 0.0025),
     }
 
-    tier, tier_steps_done = 0, 0
+    tier, tier_steps_done = args.start_tier, 0
     pool_idx = len(list(sp_pool.glob("sp_*.json")))
     pfsp_ema: dict[str, float] = {}
     if state_path.exists():
         try:
             st = json.loads(state_path.read_text(encoding="utf-8"))
-            tier = int(st.get("tier", 0))
+            tier = int(st.get("tier", tier))
             pfsp_ema = dict(st.get("pfsp_ema", {}))
             pool_idx = max(pool_idx, int(st.get("pool_idx", pool_idx)))
         except Exception:
             pass
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Starting WdbTurboVecEnv ({args.workers}x{args.k}={args.workers*args.k} envs) on device={dev}")
+    print(f"Starting Run #5 WdbTurboVecEnv ({args.workers}x{args.k}={args.workers*args.k} envs, obs={OBS_SIZE}) on device={dev}")
     env = WdbTurboVecEnv(n_workers=args.workers, k_per_worker=args.k, tier=tier, selfplay_dir=str(sp_pool))
     env.reload_pool(compute_pfsp_weights(sp_pool, pfsp_ema))
 
@@ -121,10 +123,11 @@ def main():
         model.verbose = 1
         model.learning_rate = args.lr
         model.lr_schedule = lambda _: args.lr
+        model.n_epochs = 6
     else:
         model = PPO(
             "MlpPolicy", env, learning_rate=args.lr, n_steps=256, batch_size=256, n_epochs=6,
-            gamma=0.9985, gae_lambda=0.97, ent_coef=0.008, clip_range=0.15,
+            gamma=0.9985, gae_lambda=0.97, ent_coef=0.005, clip_range=0.15,
             policy_kwargs={"net_arch": [256, 256], "activation_fn": torch.nn.Tanh},
             verbose=1, device=dev,
         )
@@ -174,7 +177,7 @@ def main():
         sync_kaggle_out(args.out)
 
     env.close()
-    print(f"\nDONE! Saved Run #4 model -> {args.out} & models/wdb.policy.json")
+    print(f"\nDONE! Saved Run #5 model -> {args.out} & models/wdb.policy.json")
 
 
 if __name__ == "__main__":

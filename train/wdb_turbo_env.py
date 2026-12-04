@@ -11,13 +11,14 @@ ACTION_TABLE = (
     [h | v | m for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN) for m in (0, HEAVY, GRAPPLE)]
     + [h | v | HEAVY | GRAPPLE for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN)]
 )
-OBS_SIZE = 36
+OBS_SIZE = 44
 REC_BYTES = OBS_SIZE * 4 + 4 + 1 + 1 + 1 + 2 + 3
 STEP_DTYPE = np.dtype([
     ("obs", "<f4", (OBS_SIZE,)), ("rew", "<f4"), ("done", "u1"),
     ("win", "i1"), ("mode", "u1"), ("opp_idx", "<i2"), ("pad", "u1", (3,)),
 ])
-MODE_NAMES = {0: "idle", 1: "easy", 2: "medium", 3: "hard", 4: "tape", 5: "selfplay"}
+assert STEP_DTYPE.itemsize == REC_BYTES
+MODE_NAMES = {0: "idle", 1: "easy", 2: "medium", 3: "hard", 4: "tape", 5: "selfplay", 6: "bait", 7: "aggro"}
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -34,7 +35,7 @@ def _read_exact(stream, n: int) -> bytes:
 
 
 class WdbTurboVecEnv(VecEnv):
-    def __init__(self, n_workers: int = 4, k_per_worker: int = 16, tier: int = 0, selfplay_dir: str = "models/selfplay_pool"):
+    def __init__(self, n_workers: int = 4, k_per_worker: int = 16, tier: int = 3, selfplay_dir: str = "models/selfplay_pool"):
         self.n_workers = n_workers
         self.k_per_worker = k_per_worker
         self.tier = tier

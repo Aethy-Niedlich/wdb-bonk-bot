@@ -7,7 +7,7 @@ import {
 } from '../sim/features.mjs';
 
 const K = Number(process.argv[2] || 16);
-const REC_BYTES = OBS_SIZE * 4 + 4 + 1 + 1 + 1 + 2 + 3; // 156 bytes
+const REC_BYTES = OBS_SIZE * 4 + 4 + 1 + 1 + 1 + 2 + 3; // 188 bytes
 const MAX_STEPS = 1200;
 
 const WIDTH = 730, HALF_W = 365, BALL_MAX_V = 600, BALL_R = 12.5;
@@ -123,13 +123,15 @@ function expectedBallAt(traj, fi) {
 const brakeDir = (vx) => (vx > 4 ? LEFT : vx < -4 ? RIGHT : 0);
 
 class JsRuleBoss {
-  constructor(enablePlaybook, rushKickoff, stride) {
-    this.enablePlaybook = enablePlaybook; this.rushKickoff = rushKickoff; this.stride = Math.max(1, stride); this.reset();
+  constructor(enablePlaybook, rushKickoff, stride, aggro = false, randomDelay = false) {
+    this.enablePlaybook = enablePlaybook; this.rushKickoff = rushKickoff; this.stride = Math.max(1, stride);
+    this.aggro = aggro; this.randomDelay = randomDelay; this.reset();
   }
   reset() {
     this.lastBits = 0; this.holdTicks = 0; this.grabStartDist = 0;
     this.noRegrabUntil = -1; this.ownThrowUntil = -1; this.jump = null; this.jumpT = 0;
     this.lastJumpEnd = -99; this.clipIdx = null; this.clipFrame = 0; this.koStop = null; this.clipCd = 0;
+    this.rushDelay = (this.randomDelay && Math.random() < 0.35) ? (5 + Math.floor(Math.random() * 20)) : 0;
   }
   ballNearest(ox, oy, bx, by) {
     const dist = Math.hypot(bx - ox, by - oy), bd = dist - BALL_R;
@@ -302,6 +304,7 @@ class JsRuleBoss {
     return bits;
   }
   act(state, oppId, selfId, stepNum) {
+    if (state.ftu >= 0) return 0;
     const o = state.discs[String(oppId)];
     if (!o || !o.alive) { this.reset(); return 0; }
     if (this.stride > 1 && (stepNum % this.stride !== 0) && !o.holdingBall) return this.lastBits;
@@ -330,6 +333,7 @@ class JsRuleBoss {
       const bspd = Math.hypot(bvx, bvy);
       if ((dist < 38 && radV < -25) || dist < 30) return doRel((bx < ox ? RIGHT : LEFT) | (by > oy && oy < 452 ? UP : 0));
       const [nowV, bestV] = this.planRelease(ox, oy, ovx, ovy, bx, by, bvx, bvy, ex, ey);
+      if (this.aggro && this.holdTicks >= 2 && (nowV >= 450 || (nowV >= 190 && bvx >= 180 && nowV >= bestV - 40))) return doRel(0);
       if (this.holdTicks >= 3 && (nowV >= 650 || (nowV >= 280 && bvx >= 250 && nowV >= bestV - 30))) return doRel(0);
       if (this.holdTicks >= 16 && nowV >= 160 && bvx >= 210) return doRel(0);
       if (this.holdTicks >= 28 && nowV >= 90 && bvx >= 150) return doRel(0);
@@ -361,7 +365,7 @@ class JsRuleBoss {
     const bn = this.ballNearest(ox, oy, bx, by);
     const minD = (still || Math.hypot(bvx, bvy) <= 120) ? 32 : 42;
 
-    if (this.rushKickoff && stepNum === 0 && this.clipIdx === null && KO_OPENERS.length) {
+    if (this.rushKickoff && stepNum === this.rushDelay && this.clipIdx === null && KO_OPENERS.length) {
       const pick = KO_OPENERS[Math.floor(Math.random() * KO_OPENERS.length)];
       this.clipIdx = pick[0]; this.koStop = pick[1]; this.clipFrame = 0;
     }
@@ -435,7 +439,7 @@ class JsRuleBoss {
     }
 
     const hitGoalPt = flight.find((q) => inNet(q[1], q[2], 'ours'));
-    const ours = bx <= 380 || stepNum < 50;
+    const ours = bx <= (this.aggro ? 405 : 380) || stepNum < 50;
     const onTheirRope = !ours && Math.hypot(ex - bx, ey - by) < 140 && dist > 160;
     if (onFloor && !ownThrow && !onTheirRope && (ours || hitGoalPt || (bx <= 380 && bvx < -40)) && stepNum - this.lastJumpEnd > 8) {
       const plan = this.planInterceptJump(ox, oy, ovx, flight, stamina, hitGoalPt ? hitGoalPt[0] - 0.03 : 1.4, still);
@@ -455,7 +459,7 @@ class JsRuleBoss {
         }
       }
     } else if (ours && stepNum >= this.ownThrowUntil) {
-      spotX = Math.max(75, Math.min(315, bx - 55));
+      spotX = Math.max(75, Math.min(this.aggro ? 340 : 315, bx - (this.aggro ? 42 : 55)));
     }
 
     let bits = 0;
@@ -473,22 +477,62 @@ class JsRuleBoss {
   }
 }
 
+class JsBaiterBoss {
+  constructor() {
+    this.boss = new JsRuleBoss(true, false, 1, false, false);
+    this.reset();
+  }
+  reset() {
+    this.boss.reset();
+    this.triggered = false;
+    this.waitX = 145 + Math.random() * 105;
+    this.baitWait = 45 + Math.floor(Math.random() * 90);
+  }
+  act(state, oppId, selfId, stepNum) {
+    if (state.ftu >= 0) return 0;
+    const o = state.discs[String(oppId)];
+    if (!o || !o.alive) { this.reset(); return 0; }
+    const isRed = o.team === TEAM_RED;
+    const cx = (x) => (isRed ? WIDTH - x : x), cvx = (v) => (isRed ? -v : v);
+    const ox = cx(o.x), oy = o.y, ovx = cvx(o.xv), ovy = o.yv;
+    const bx = cx(state.ball.x), by = state.ball.y, bvx = cvx(state.ball.xv), bvy = state.ball.yv;
+    const bspd = Math.hypot(bvx, bvy);
+    if (!this.triggered && (bx < 375 || bspd > 45 || o.holdingBall || Math.hypot(bx - ox, by - oy) < 135 || (stepNum > this.baitWait && Math.random() < 0.03))) {
+      this.triggered = true;
+    }
+    if (this.triggered) return this.boss.act(state, oppId, selfId, stepNum);
+    const flight = simFlight(bx, by, bvx, bvy, 1.2);
+    const goalX = this.waitX + 25 * Math.sin(stepNum * 0.08);
+    let bits = 0;
+    if (oy >= 454.5) {
+      const dx = goalX - ox, wv = Math.max(-GROUND_VMAX, Math.min(GROUND_VMAX, dx * 2.0));
+      if (wv > ovx + 6) bits = RIGHT; else if (wv < ovx - 6) bits = LEFT;
+      if (stepNum % 47 === 0 && Math.random() < 0.35) bits |= UP;
+    }
+    bits = this.boss.safetyLayer(ox, oy, ovx, ovy, flight, bits, o.stamina ?? 1000, true, stepNum);
+    return isRed ? mirrorBits(bits) : bits;
+  }
+}
+
 const BACKPLAY_STATES = [];
 {
   const genEng = new WdbEngine();
-  const rb0 = new JsRuleBoss(true, true, 1);
-  const rb1 = new JsRuleBoss(true, true, 1);
+  const rb0 = new JsRuleBoss(true, true, 1, true, false);
+  const rb1 = new JsRuleBoss(true, true, 1, false, false);
+  const b2Path = path.resolve('models/selfplay_pool/boss_v2_run4.json');
   const b1Path = path.resolve('models/selfplay_pool/boss_v1.json');
-  const boss1 = fs.existsSync(b1Path) ? new JsOppPolicy(b1Path) : null;
+  const bossPol = fs.existsSync(b2Path) ? new JsOppPolicy(b2Path) : (fs.existsSync(b1Path) ? new JsOppPolicy(b1Path) : null);
   for (let gi = 0; gi < 45 && BACKPLAY_STATES.length < 140; gi++) {
-    genEng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], 5000 + gi, { skipCountdown: true });
+    genEng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], 6000 + gi, { skipCountdown: true });
     rb0.reset(); rb1.reset();
-    const tape = (gi % 2 === 0 && SIM_TAPES.length) ? SIM_TAPES[gi % SIM_TAPES.length] : null;
+    const tape = (gi % 3 === 0 && SIM_TAPES.length) ? SIM_TAPES[gi % SIM_TAPES.length] : null;
     for (let t = 0; t < 240; t++) {
       const st = genEng.getState();
       const b1 = tape && t < tape.canon.length ? tape.canon[t]
-        : (boss1 ? boss1.actBits(buildObs(st, 1, 0, false), 0.7) : rb1.act(st, 1, 0, t));
-      const b0 = rb0.act(st, 0, 1, t);
+        : (bossPol ? bossPol.actBits(buildObs(st, 1, 0, false), 0.5) : rb1.act(st, 1, 0, t));
+      const b0 = (gi % 2 === 0 && bossPol)
+        ? mirrorBits(bossPol.actBits(buildObs(st, 0, 1, true), 0.5))
+        : rb0.act(st, 0, 1, t);
       const res = genEng.step({ '0': b0, '1': b1 }, 1);
       if (res.winner !== null) break;
       const d0 = res.state.discs['0'], d1 = res.state.discs['1'], bb = res.state.ball;
@@ -498,19 +542,23 @@ const BACKPLAY_STATES = [];
     }
   }
 }
-console.error(`[turbo_bridge] K=${K} | tapes=${ALL_TAPES.length} | openers=${KO_OPENERS.length} | native_backplay=${BACKPLAY_STATES.length}`);
+console.error(`[turbo_bridge Run5] K=${K} | obs=${OBS_SIZE} | tapes=${ALL_TAPES.length} | openers=${KO_OPENERS.length} | backplay=${BACKPLAY_STATES.length}`);
 
-const MODE_IDLE = 0, MODE_EASY = 1, MODE_MED = 2, MODE_HARD = 3, MODE_TAPE = 4, MODE_SP = 5;
+const MODE_IDLE = 0, MODE_EASY = 1, MODE_MED = 2, MODE_HARD = 3, MODE_TAPE = 4, MODE_SP = 5, MODE_BAIT = 6, MODE_AGGRO = 7;
 const TIER_MIX = {
   0: [[MODE_IDLE, 1.0]],
   1: [[MODE_EASY, 0.80], [MODE_IDLE, 0.20]],
-  2: [[MODE_MED,  0.75], [MODE_EASY, 0.20], [MODE_IDLE, 0.05]],
-  3: [[MODE_HARD, 0.45], [MODE_TAPE, 0.25], [MODE_MED,  0.20], [MODE_EASY, 0.10]],
-  4: [[MODE_SP,   0.70], [MODE_HARD, 0.15], [MODE_TAPE, 0.10], [MODE_MED,  0.05]],
+  2: [[MODE_MED,  0.65], [MODE_BAIT, 0.15], [MODE_EASY, 0.20]],
+  3: [[MODE_SP,   0.25], [MODE_HARD, 0.25], [MODE_BAIT, 0.20], [MODE_AGGRO, 0.15], [MODE_TAPE, 0.15]],
+  4: [[MODE_SP,   0.55], [MODE_BAIT, 0.15], [MODE_HARD, 0.12], [MODE_AGGRO, 0.10], [MODE_TAPE, 0.08]],
+  8: [[MODE_HARD, 0.50], [MODE_TAPE, 0.50]], // Eval: Apples-to-apples Tier-3 Mix
+  9: [[MODE_BAIT, 1.0]],                     // Eval: Anti-standoff vs BaiterBoss
+  10: [[MODE_SP,  1.0]],                     // Eval: vs target pool (lag=0)
+  11: [[MODE_SP,  1.0]],                     // Eval: vs target pool (lag=2)
 };
 const SHAPING_SCALE = { 0: 1.0, 1: 0.75, 2: 0.45, 3: 0.35, 4: 0.25 };
 
-let currentTier = 0;
+let currentTier = 3;
 let poolList = [];
 const poolCache = new Map();
 
@@ -532,24 +580,37 @@ function reloadPool(cfg) {
 class SlotEnv {
   constructor() {
     this.eng = new WdbEngine();
-    this.easyBoss = new JsRuleBoss(false, false, 3);
-    this.medBoss  = new JsRuleBoss(false, false, 1);
-    this.hardBoss = new JsRuleBoss(true,  true,  1);
+    this.easyBoss = new JsRuleBoss(false, false, 3, false, false);
+    this.medBoss  = new JsRuleBoss(false, false, 1, false, false);
+    this.hardBoss = new JsRuleBoss(true,  true,  1, false, true);
+    this.evalHardBoss = new JsRuleBoss(true, true, 1, false, false);
+    this.aggroBoss = new JsRuleBoss(true, true,  1, true,  false);
+    this.baitBoss = new JsBaiterBoss();
     this.activeBoss = this.hardBoss;
     this.mode = MODE_HARD; this.oppIdx = -1; this.oppPolicy = null;
     this.tape = null; this.tapeBroken = false;
     this.mirror = false; this.selfId = 1; this.oppId = 0; this.selfTeam = TEAM_BLUE; this.oppTeam = TEAM_RED;
-    this.steps = 0; this.state = null;
+    this.steps = 0; this.activeSteps = 0; this.centerIdleTicks = 0;
+    this.lagTicks = 0; this.actQueue = []; this.lastSentBits = 0;
+    this.state = null;
   }
   reset(seed) {
-    this.steps = 0;
+    this.steps = 0; this.activeSteps = 0; this.centerIdleTicks = 0;
     this.mirror = Math.random() < 0.5;
     this.selfTeam = this.mirror ? TEAM_RED : TEAM_BLUE;
     this.oppTeam = this.mirror ? TEAM_BLUE : TEAM_RED;
     this.selfId = this.selfTeam === TEAM_RED ? 0 : 1;
     this.oppId = 1 - this.selfId;
     this.easyBoss.reset(); this.medBoss.reset(); this.hardBoss.reset();
+    this.evalHardBoss.reset(); this.aggroBoss.reset(); this.baitBoss.reset();
     this.tape = null; this.tapeBroken = false; this.oppIdx = -1; this.oppPolicy = null;
+
+    if (currentTier === 11) this.lagTicks = 2;
+    else if (currentTier >= 8) this.lagTicks = 0;
+    else if (currentTier >= 3) this.lagTicks = [0, 1, 2, 2, 3, 3][Math.floor(Math.random() * 6)];
+    else this.lagTicks = 0;
+    this.actQueue = new Array(this.lagTicks).fill(0);
+    this.lastSentBits = 0;
 
     const mix = TIER_MIX[currentTier] || TIER_MIX[4];
     let r = Math.random(), chosen = mix[mix.length - 1][0];
@@ -566,47 +627,88 @@ class SlotEnv {
     if (chosen === MODE_TAPE && !SIM_TAPES.length) chosen = MODE_HARD;
     this.mode = chosen;
 
-    if (chosen === MODE_TAPE) { this.tape = SIM_TAPES[Math.floor(Math.random() * SIM_TAPES.length)]; this.activeBoss = this.hardBoss; }
+    if (chosen === MODE_TAPE) { this.tape = SIM_TAPES[Math.floor(Math.random() * SIM_TAPES.length)]; this.activeBoss = currentTier >= 8 ? this.evalHardBoss : this.hardBoss; }
     else if (chosen === MODE_EASY) this.activeBoss = this.easyBoss;
     else if (chosen === MODE_MED) this.activeBoss = this.medBoss;
-    else this.activeBoss = this.hardBoss;
+    else if (chosen === MODE_BAIT) this.activeBoss = this.baitBoss;
+    else if (chosen === MODE_AGGRO) this.activeBoss = this.aggroBoss;
+    else this.activeBoss = currentTier >= 8 ? this.evalHardBoss : this.hardBoss;
 
-    const useBackplay = currentTier >= 2 && chosen !== MODE_TAPE && BACKPLAY_STATES.length && Math.random() < 0.20;
+    const isTrain = currentTier < 8;
+    const useBackplay = isTrain && currentTier >= 2 && chosen !== MODE_TAPE && BACKPLAY_STATES.length && Math.random() < 0.20;
     if (useBackplay) {
       const snap = BACKPLAY_STATES[Math.floor(Math.random() * BACKPLAY_STATES.length)];
       this.eng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], seed, { initialState: structuredClone(snap) });
       this.eng.winner = null; this.eng.frame = 0; this.eng.lastBits = {};
       this.state = this.eng.getState();
+    } else if (isTrain && chosen !== MODE_TAPE && Math.random() < 0.15) {
+      this.eng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], seed, { skipCountdown: false });
+      const skip = 55 + Math.floor(Math.random() * 30);
+      const res = this.eng.step({ '0': 0, '1': 0 }, skip);
+      this.eng.frame = 0;
+      this.state = res.state;
     } else {
       this.state = this.eng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], seed, { skipCountdown: true });
     }
-    return buildObs(this.state, this.selfId, this.oppId, this.mirror);
+    return buildObs(this.state, this.selfId, this.oppId, this.mirror, 0);
   }
   step(actionIdx, outBuf, off) {
     this.steps++;
     const prev = this.state;
+    const inCd = prev.ftu >= 0;
+    if (!inCd) this.activeSteps++;
+
     const rawBits = ACTION_TABLE[actionIdx] ?? 0;
-    const botBits = this.mirror ? mirrorBits(rawBits) : rawBits;
+    this.lastSentBits = inCd ? 0 : rawBits;
+    let execRaw = rawBits;
+    if (this.lagTicks > 0) {
+      this.actQueue.push(inCd ? 0 : rawBits);
+      execRaw = this.actQueue.shift();
+    }
+    const botBits = (inCd || !execRaw) ? 0 : (this.mirror ? mirrorBits(execRaw) : execRaw);
 
     let oppBits = 0;
-    if (this.mode === MODE_IDLE) oppBits = 0;
-    else if (this.mode === MODE_SP && this.oppPolicy) {
-      const oppObs = buildObs(prev, this.oppId, this.selfId, !this.mirror);
-      const oppRaw = this.oppPolicy.actBits(oppObs, 0.65);
-      oppBits = (!this.mirror) ? mirrorBits(oppRaw) : oppRaw;
-    } else if (this.mode === MODE_TAPE && !this.tapeBroken && this.tape && (this.steps - 1) < this.tape.canon.length) {
-      const tr = this.tape.canon[this.steps - 1];
-      oppBits = this.oppTeam === TEAM_RED ? mirrorBits(tr) : tr;
-    } else {
-      oppBits = this.activeBoss.act(prev, this.oppId, this.selfId, this.steps - 1);
+    if (!inCd) {
+      const aStep = Math.max(0, this.activeSteps - 1);
+      if (this.mode === MODE_IDLE) oppBits = 0;
+      else if (this.mode === MODE_SP && this.oppPolicy) {
+        const oppObs = buildObs(prev, this.oppId, this.selfId, !this.mirror, 0);
+        const oppTemp = currentTier >= 8 ? 0.0 : 0.65;
+        let oppRaw = 0;
+        if (oppTemp <= 0) {
+          // Deterministic argmax for eval
+          let x = this.oppPolicy.inSize < oppObs.length ? oppObs.subarray(0, this.oppPolicy.inSize) : oppObs;
+          for (let li = 0; li < this.oppPolicy.layers.length; li++) {
+            const { inSize, outSize, w, b } = this.oppPolicy.layers[li];
+            const y = new Float32Array(outSize), isLast = li === this.oppPolicy.layers.length - 1;
+            for (let o = 0; o < outSize; o++) {
+              let s = b[o]; const row = o * inSize;
+              for (let i = 0; i < inSize; i++) s += w[row + i] * x[i];
+              y[o] = isLast ? s : Math.tanh(s);
+            }
+            x = y;
+          }
+          let bi = 0, bv = -1e9;
+          for (let i = 0; i < x.length; i++) if (x[i] > bv) { bv = x[i]; bi = i; }
+          oppRaw = this.oppPolicy.actionTable[bi] ?? 0;
+        } else {
+          oppRaw = this.oppPolicy.actBits(oppObs, oppTemp);
+        }
+        oppBits = (!this.mirror) ? mirrorBits(oppRaw) : oppRaw;
+      } else if (this.mode === MODE_TAPE && !this.tapeBroken && this.tape && aStep < this.tape.canon.length) {
+        const tr = this.tape.canon[aStep];
+        oppBits = this.oppTeam === TEAM_RED ? mirrorBits(tr) : tr;
+      } else {
+        oppBits = this.activeBoss.act(prev, this.oppId, this.selfId, aStep);
+      }
     }
 
     const res = this.eng.step({ [String(this.selfId)]: botBits, [String(this.oppId)]: oppBits }, 1);
     const curr = res.state, winner = res.winner;
     this.state = curr;
 
-    if (this.mode === MODE_TAPE && !this.tapeBroken && this.tape) {
-      const exp = expectedBallAt(this.tape.traj, this.steps - 1);
+    if (!inCd && this.mode === MODE_TAPE && !this.tapeBroken && this.tape) {
+      const exp = expectedBallAt(this.tape.traj, Math.max(0, this.activeSteps - 1));
       if (exp) {
         const bn = curr.ball, bxc = this.oppTeam === TEAM_RED ? WIDTH - bn.x : bn.x;
         if (Math.hypot(bxc - exp[0], bn.y - exp[1]) > 55) this.tapeBroken = true;
@@ -621,25 +723,32 @@ class SlotEnv {
     const sc = SHAPING_SCALE[currentTier] ?? 0.25;
 
     if (!meCurr.alive && mePrev.alive) r -= 3.0;
-    if (winner === this.selfTeam) r += 6.0 + 1.5 * Math.max(0, 1 - this.steps / MAX_STEPS);
+    if (winner === this.selfTeam) r += 6.0 + 1.5 * Math.max(0, 1 - this.activeSteps / MAX_STEPS);
     else if (winner === this.oppTeam && meCurr.alive) r -= 2.5;
 
-    if (meCurr.alive) {
+    if (meCurr.alive && curr.ftu < 0) {
       const dist = Math.hypot(bCurr.x - meCurr.x, bCurr.y - meCurr.y);
       const bspd = Math.hypot(bCurr.xv, bCurr.yv);
 
+      if (bspd < 50 && Math.abs(canonBx - HALF_W) < 40) this.centerIdleTicks++;
+      else this.centerIdleTicks = 0;
+
       if ((mePrev.stamina ?? 1000) >= 500 && (meCurr.stamina ?? 1000) === 0) r -= 0.45;
-      if (!meCurr.holdingBall && (rawBits & GRAPPLE) && dist > 125) r -= 0.006;
-      if (canonSx < 95 && canonBx > 320 && canonBx < 420 && bspd < 80) r -= 0.005;
+      if (!meCurr.holdingBall && (execRaw & GRAPPLE) && dist > 125) r -= 0.006;
+
+      // Break Mexican standoffs & backwall loitering when center ball is sitting idle!
+      if (this.centerIdleTicks > 30 && !meCurr.holdingBall) r -= 0.006;
+      if (canonSx < 150 && canonBx > 280 && bspd < 100) r -= 0.006;
 
       if (meCurr.holdingBall) {
-        if (!mePrev.holdingBall) r += sc * (canonVx >= -100 ? 0.14 : 0.04);
+        if (!mePrev.holdingBall) r += sc * (canonVx >= -100 ? (this.centerIdleTicks > 20 ? 0.20 : 0.14) : 0.04);
         r += sc * 0.03 * Math.max(0, canonVx / BALL_MAX_V);
       } else if (mePrev.holdingBall && canonVx > 190) {
         r += sc * 0.40 * Math.min(1.5, canonVx / BALL_MAX_V);
       } else if (canonBx <= HALF_W + 30) {
         const dPrev = Math.hypot(prev.ball.x - (mePrev.x ?? meCurr.x), prev.ball.y - (mePrev.y ?? meCurr.y));
-        if (dist > 65 && bspd < 480) r += sc * 0.005 * Math.max(-3, Math.min(3, dPrev - dist));
+        const appSc = this.centerIdleTicks > 20 ? 0.008 : 0.005;
+        if (dist > 65 && bspd < 480) r += sc * appSc * Math.max(-3, Math.min(3, dPrev - dist));
       }
       if (canonBx > HALF_W) r += sc * 0.007 * Math.max(0, canonVx / BALL_MAX_V);
     }
@@ -647,7 +756,9 @@ class SlotEnv {
     const done = winner !== null || this.steps >= MAX_STEPS;
     const winCode = winner === this.selfTeam ? 1 : (winner === this.oppTeam ? 0 : -1);
     const doneMode = this.mode, doneOpp = this.oppIdx;
-    const nextObs = done ? this.reset(((Math.random() * 1e9) | 0) + 1) : buildObs(curr, this.selfId, this.oppId, this.mirror);
+    const nextObs = done
+      ? this.reset(((Math.random() * 1e9) | 0) + 1)
+      : buildObs(curr, this.selfId, this.oppId, this.mirror, this.lastSentBits);
 
     for (let i = 0; i < OBS_SIZE; i++) outBuf.writeFloatLE(nextObs[i], off + i * 4);
     const metaOff = off + OBS_SIZE * 4;

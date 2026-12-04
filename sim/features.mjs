@@ -38,7 +38,7 @@ export function mirrorBits(bits) {
   return rest;
 }
 
-export const OBS_SIZE = 36;
+export const OBS_SIZE = 44;
 
 function ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv) {
   let x = bx, y = by, vx = bxv, vy = byv, px = sx, py = sy, pvx = sxv, pvy = syv;
@@ -63,7 +63,7 @@ function ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv) {
   return [Math.max(-1, Math.min(3, minGap / 100)), netThreat];
 }
 
-export function buildObs(state, selfId, oppId, mirror) {
+export function buildObs(state, selfId, oppId, mirror, lastSentBits = 0) {
   const b = state.ball, d = state.discs[String(selfId)], o = oppId != null ? state.discs[String(oppId)] : null;
   const cx = (x) => (mirror ? WIDTH - x : x), cvx = (xv) => (mirror ? -xv : xv);
   const sx = cx(d?.x ?? 265), sy = d?.y ?? FLOOR_Y - 12, sxv = cvx(d?.xv ?? 0), syv = d?.yv ?? 0;
@@ -71,6 +71,8 @@ export function buildObs(state, selfId, oppId, mirror) {
   const ox = o?.alive ? cx(o.x) : HALF_W, oy = o?.alive ? o.y : HALF_H, oxv = cvx(o?.xv ?? 0), oyv = o?.yv ?? 0;
   const ostam = o?.alive ? (o.stamina ?? 1000) : 1000;
   const [hazGap, netThreat] = ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv);
+  const sr = d?.alive && Array.isArray(d?.rope) ? d.rope : null;
+  const orp = o?.alive && Array.isArray(o?.rope) ? o.rope : null;
   const vals = [
     (sx - HALF_W) / HALF_W, (sy - HALF_H) / HALF_H, sxv / PLAYER_MAX_V, syv / PLAYER_MAX_V,
     (d?.grappleMs ?? 5000) / 5000, (d?.stamina ?? 1000) / 1000,
@@ -83,6 +85,9 @@ export function buildObs(state, selfId, oppId, mirror) {
     (RIGHT_WALL_X - bx) / WIDTH, (GOAL_Y - by) / HEIGHT, (bx - LEFT_WALL_X) / WIDTH, (GOAL_Y - by) / HEIGHT,
     bx < HALF_W ? 1 : 0, Math.min(Math.max(state.ftu ?? 0, 0), 90) / 90,
     ostam / 1000, ostam < 500 ? 1 : 0, o?.heavy ? 1 : 0, o?.onFloor ?? true ? 1 : 0, hazGap, netThreat,
+    sr ? 1 : 0, sr ? (cx(sr[0]) - sx) / 120 : 0, sr ? (sr[1] - sy) / 120 : 0,
+    orp ? 1 : 0, orp ? (cx(orp[0]) - ox) / 120 : 0, orp ? (orp[1] - oy) / 120 : 0,
+    (lastSentBits & GRAPPLE) ? 1 : 0, (lastSentBits & HEAVY) ? 1 : 0,
   ];
   const out = new Float32Array(OBS_SIZE);
   for (let i = 0; i < OBS_SIZE; i++) out[i] = Math.max(-5, Math.min(5, Math.fround(vals[i])));
