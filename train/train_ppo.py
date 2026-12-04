@@ -23,10 +23,7 @@ def export_policy_json(model: PPO, path: str, with_meta: bool = False) -> None:
         "w": base64.b64encode(np.ascontiguousarray(l.weight.detach().cpu().numpy(), dtype="<f4").tobytes()).decode("ascii"),
         "b": base64.b64encode(np.ascontiguousarray(l.bias.detach().cpu().numpy(), dtype="<f4").tobytes()).decode("ascii"),
     } for l in layers]
-    out = {
-        "format": "wdb-rl-policy/1", "obsSize": OBS_SIZE, "actionTable": ACTION_TABLE,
-        "activation": "tanh", "layers": layers_json,
-    }
+    out = {"format": "wdb-rl-policy/1", "obsSize": OBS_SIZE, "actionTable": ACTION_TABLE, "activation": "tanh", "layers": layers_json}
     if with_meta:
         out["timesteps"] = int(model.num_timesteps)
         out["exportedAt"] = datetime.now(timezone.utc).isoformat()
@@ -43,7 +40,7 @@ def sync_kaggle_out(out_model: str) -> None:
         out_model, "models/wdb.policy.json", "models/train_state.json",
         "data/kickoff_tapes.json", "models/wdb_bc.zip",
         "sim/features.mjs", "train/wdb_turbo_env.py", "train/turbo_bridge.mjs",
-        "train/pretrain_bc.py", "train/train_ppo.py",
+        "train/pretrain_bc.py", "train/train_ppo.py", "models/selfplay_pool/boss_v1.json",
     ]:
         p = Path(src)
         if p.exists():
@@ -60,39 +57,31 @@ class TierTrackerCallback(BaseCallback):
     def _on_step(self) -> bool:
         for info in self.locals.get("infos", []):
             w = info.get("win")
-            if w is None:
-                continue
+            if w is None: continue
             self.outcomes.append(float(w))
             mode = info.get("opp_mode", "?")
             self.by_mode.setdefault(mode, deque(maxlen=400)).append(float(w))
             tag = info.get("opp_tag")
             if mode == "selfplay" and tag:
-                prev = self.pfsp_ema.get(tag, 0.5)
-                self.pfsp_ema[tag] = 0.90 * prev + 0.10 * float(w)
+                self.pfsp_ema[tag] = 0.90 * self.pfsp_ema.get(tag, 0.5) + 0.10 * float(w)
         return True
 
     def win_rate(self) -> tuple[float, int]:
-        if not self.outcomes:
-            return 0.0, 0
-        return float(sum(self.outcomes) / len(self.outcomes)), len(self.outcomes)
+        return (float(sum(self.outcomes) / len(self.outcomes)), len(self.outcomes)) if self.outcomes else (0.0, 0)
 
 
 def compute_pfsp_weights(sp_pool: Path, pfsp_ema: dict[str, float]) -> dict[str, float]:
-    wmap = {}
-    for f in sorted(sp_pool.glob("*.json")):
-        wr = pfsp_ema.get(f.name, 0.45)
-        wmap[f.name] = round(float((1.05 - wr) ** 2), 4)
-    return wmap
+    return {f.name: round(float((1.05 - pfsp_ema.get(f.name, 0.45)) ** 2), 4) for f in sorted(sp_pool.glob("*.json"))}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--k", type=int, default=16)
-    ap.add_argument("--steps", type=int, default=15_000_000)
+    ap.add_argument("--steps", type=int, default=12_000_000)
     ap.add_argument("--chunk", type=int, default=245_760)
     ap.add_argument("--resume", type=str, default="models/wdb_bc.zip")
-    ap.add_argument("--lr", type=float, default=1.8e-4)
+    ap.add_argument("--lr", type=float, default=1.5e-4)
     ap.add_argument("--out", type=str, default="models/wdb_ppo.zip")
     args = ap.parse_args()
 
@@ -102,15 +91,14 @@ def main():
     state_path = Path("models/train_state.json")
 
     TIERS = {
-        0: (0.85, 120,   450_000, 0.010),
-        1: (0.75, 150,   750_000, 0.008),
-        2: (0.65, 180, 1_400_000, 0.007),
-        3: (0.58, 180, 2_200_000, 0.006),
-        4: (1.01, 200, 999_999_999, 0.004),
+        0: (0.85, 120,   450_000, 0.0080),
+        1: (0.75, 150,   750_000, 0.0060),
+        2: (0.65, 180, 1_400_000, 0.0050),
+        3: (0.58, 180, 2_200_000, 0.0040),
+        4: (1.01, 200, 999_999_999, 0.0025),
     }
 
-    tier = 0
-    tier_steps_done = 0
+    tier, tier_steps_done = 0, 0
     pool_idx = len(list(sp_pool.glob("sp_*.json")))
     pfsp_ema: dict[str, float] = {}
     if state_path.exists():
@@ -135,14 +123,13 @@ def main():
         model.lr_schedule = lambda _: args.lr
     else:
         model = PPO(
-            "MlpPolicy", env, learning_rate=args.lr, n_steps=256, batch_size=512,
-            gamma=0.9988, gae_lambda=0.97, ent_coef=0.01, clip_range=0.15,
+            "MlpPolicy", env, learning_rate=args.lr, n_steps=256, batch_size=256, n_epochs=6,
+            gamma=0.9985, gae_lambda=0.97, ent_coef=0.008, clip_range=0.15,
             policy_kwargs={"net_arch": [256, 256], "activation_fn": torch.nn.Tanh},
             verbose=1, device=dev,
         )
 
-    remaining = args.steps
-    last_snap_step = 0
+    remaining, last_snap_step = args.steps, 0
     tier_outcomes = deque(maxlen=250)
 
     while remaining > 0:
@@ -178,8 +165,7 @@ def main():
             pool_idx += 1
             export_policy_json(model, str(sp_pool / f"sp_{pool_idx:03d}.json"))
             last_snap_step = model.num_timesteps
-            old_snaps = sorted(sp_pool.glob("sp_*.json"))
-            for old in old_snaps[:-14]:
+            for old in sorted(sp_pool.glob("sp_*.json"))[:-14]:
                 old.unlink(missing_ok=True)
             print(f"Added PFSP snapshot sp_{pool_idx:03d}.json (pool={len(list(sp_pool.glob('*.json')))})")
 
@@ -188,7 +174,7 @@ def main():
         sync_kaggle_out(args.out)
 
     env.close()
-    print(f"\nDONE! Saved final Run #3 model -> {args.out} & models/wdb.policy.json")
+    print(f"\nDONE! Saved Run #4 model -> {args.out} & models/wdb.policy.json")
 
 
 if __name__ == "__main__":

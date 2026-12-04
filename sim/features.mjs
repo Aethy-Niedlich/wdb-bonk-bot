@@ -37,7 +37,9 @@ export function mirrorBits(bits) {
   if (bits & RIGHT) rest |= LEFT;
   return rest;
 }
+
 export const OBS_SIZE = 36;
+
 function ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv) {
   let x = bx, y = by, vx = bxv, vy = byv, px = sx, py = sy, pvx = sxv, pvy = syv;
   const inAir = py < 454.5;
@@ -60,6 +62,7 @@ function ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv) {
   }
   return [Math.max(-1, Math.min(3, minGap / 100)), netThreat];
 }
+
 export function buildObs(state, selfId, oppId, mirror) {
   const b = state.ball, d = state.discs[String(selfId)], o = oppId != null ? state.discs[String(oppId)] : null;
   const cx = (x) => (mirror ? WIDTH - x : x), cvx = (xv) => (mirror ? -xv : xv);

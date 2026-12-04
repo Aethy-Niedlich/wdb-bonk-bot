@@ -32,8 +32,8 @@ def main():
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     env = WdbTurboVecEnv(n_workers=args.workers, k_per_worker=args.k, tier=2)
     model = PPO(
-        "MlpPolicy", env, learning_rate=1e-4, n_steps=512, batch_size=512,
-        gamma=0.9988, gae_lambda=0.97, ent_coef=0.01, clip_range=0.15,
+        "MlpPolicy", env, learning_rate=1.5e-4, n_steps=256, batch_size=256, n_epochs=6,
+        gamma=0.9985, gae_lambda=0.97, ent_coef=0.008, clip_range=0.15,
         policy_kwargs={"net_arch": [256, 256], "activation_fn": torch.nn.Tanh},
         verbose=1, device=dev,
     )
@@ -56,40 +56,34 @@ def main():
         rng.shuffle(tr_idx)
         for i in range(0, len(tr_idx), args.batch):
             b = tr_idx[i : i + args.batch]
-            xb = torch.from_numpy(obs[b]).to(dev)
-            yb = torch.from_numpy(act[b]).to(dev)
+            xb, yb = torch.from_numpy(obs[b]).to(dev), torch.from_numpy(act[b]).to(dev)
             feat = policy.extract_features(xb, policy.pi_features_extractor)
-            logits = policy.action_net(policy.mlp_extractor.forward_actor(feat))
-            loss = loss_fn(logits, yb)
+            loss = loss_fn(policy.action_net(policy.mlp_extractor.forward_actor(feat)), yb)
             opt.zero_grad(); loss.backward(); opt.step()
 
         with torch.no_grad():
-            xv = torch.from_numpy(obs[va_idx]).to(dev)
-            yv = torch.from_numpy(act[va_idx]).to(dev)
+            xv, yv = torch.from_numpy(obs[va_idx]).to(dev), torch.from_numpy(act[va_idx]).to(dev)
             vfeat = policy.extract_features(xv, policy.pi_features_extractor)
-            vlogits = policy.action_net(policy.mlp_extractor.forward_actor(vfeat))
-            acc = (vlogits.argmax(dim=-1) == yv).float().mean().item()
+            acc = (policy.action_net(policy.mlp_extractor.forward_actor(vfeat)).argmax(dim=-1) == yv).float().mean().item()
         if ep % 5 == 0 or ep == 1 or ep == args.epochs:
             print(f"BC epoch {ep:2d}/{args.epochs} | block-val acc = {acc*100:.1f}%")
 
     if args.warmup_steps > 0:
         print(f"=== Warming up critic for {args.warmup_steps} steps (actor frozen, device={dev}) ===")
         w_before = policy.action_net.weight.detach().clone()
-        for p in actor_params:
-            p.requires_grad = False
+        for p in actor_params: p.requires_grad = False
         prev_ent = model.ent_coef
         model.ent_coef = 0.0
         model.learn(total_timesteps=args.warmup_steps)
         model.ent_coef = prev_ent
-        for p in actor_params:
-            p.requires_grad = True
-        assert torch.equal(w_before, policy.action_net.weight.detach()), "Actor moved during warmup!"
-        print("Critic warmup complete (actor untouched).")
+        for p in actor_params: p.requires_grad = True
+        assert torch.equal(w_before, policy.action_net.weight.detach())
+        print("Critic warmup complete.")
 
     Path("models").mkdir(exist_ok=True)
     model.save(args.out)
     env.close()
-    print(f"Saved BC + critic-warmed checkpoint -> {args.out}")
+    print(f"Saved BC checkpoint -> {args.out}")
 
 
 if __name__ == "__main__":

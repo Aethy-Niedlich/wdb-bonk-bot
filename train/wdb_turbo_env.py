@@ -12,17 +12,11 @@ ACTION_TABLE = (
     + [h | v | HEAVY | GRAPPLE for h in (0, LEFT, RIGHT) for v in (0, UP, DOWN)]
 )
 OBS_SIZE = 36
-REC_BYTES = OBS_SIZE * 4 + 4 + 1 + 1 + 1 + 2 + 3  # 156 bytes
+REC_BYTES = OBS_SIZE * 4 + 4 + 1 + 1 + 1 + 2 + 3
 STEP_DTYPE = np.dtype([
-    ("obs", "<f4", (OBS_SIZE,)),
-    ("rew", "<f4"),
-    ("done", "u1"),
-    ("win", "i1"),
-    ("mode", "u1"),
-    ("opp_idx", "<i2"),
-    ("pad", "u1", (3,)),
+    ("obs", "<f4", (OBS_SIZE,)), ("rew", "<f4"), ("done", "u1"),
+    ("win", "i1"), ("mode", "u1"), ("opp_idx", "<i2"), ("pad", "u1", (3,)),
 ])
-assert STEP_DTYPE.itemsize == REC_BYTES
 MODE_NAMES = {0: "idle", 1: "easy", 2: "medium", 3: "hard", 4: "tape", 5: "selfplay"}
 
 
@@ -33,10 +27,9 @@ def _read_exact(stream, n: int) -> bytes:
     while got < n:
         chunk = stream.read(n - got)
         if not chunk:
-            raise RuntimeError("turbo_bridge closed unexpectedly")
-        m = len(chunk)
-        mv[got : got + m] = chunk
-        got += m
+            raise RuntimeError("turbo_bridge closed")
+        mv[got : got + len(chunk)] = chunk
+        got += len(chunk)
     return bytes(buf)
 
 
@@ -47,16 +40,9 @@ class WdbTurboVecEnv(VecEnv):
         self.tier = tier
         self.selfplay_dir = selfplay_dir
         self.pool_names: list[str] = []
-
-        obs_space = spaces.Box(-5.0, 5.0, shape=(OBS_SIZE,), dtype=np.float32)
-        act_space = spaces.Discrete(len(ACTION_TABLE))
-        super().__init__(n_workers * k_per_worker, obs_space, act_space)
-
+        super().__init__(n_workers * k_per_worker, spaces.Box(-5.0, 5.0, shape=(OBS_SIZE,), dtype=np.float32), spaces.Discrete(len(ACTION_TABLE)))
         bridge = Path(__file__).resolve().parent / "turbo_bridge.mjs"
-        self.procs = [
-            subprocess.Popen(["node", str(bridge), str(k_per_worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-            for _ in range(n_workers)
-        ]
+        self.procs = [subprocess.Popen(["node", str(bridge), str(k_per_worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) for _ in range(n_workers)]
         self.pool = ThreadPoolExecutor(max_workers=n_workers)
         self._actions = None
 
@@ -77,12 +63,9 @@ class WdbTurboVecEnv(VecEnv):
     def reset(self):
         def _do(idx):
             p = self.procs[idx]
-            p.stdin.write(struct.pack("<BBI", 1, self.tier, 1000 + idx * 10007))
-            p.stdin.flush()
-            raw = _read_exact(p.stdout, self.k_per_worker * REC_BYTES)
-            return np.frombuffer(raw, dtype=STEP_DTYPE)["obs"].copy()
-        chunks = list(self.pool.map(_do, range(self.n_workers)))
-        return np.concatenate(chunks, axis=0)
+            p.stdin.write(struct.pack("<BBI", 1, self.tier, 1000 + idx * 10007)); p.stdin.flush()
+            return np.frombuffer(_read_exact(p.stdout, self.k_per_worker * REC_BYTES), dtype=STEP_DTYPE)["obs"].copy()
+        return np.concatenate(list(self.pool.map(_do, range(self.n_workers))), axis=0)
 
     def step_async(self, actions: np.ndarray) -> None:
         self._actions = np.asarray(actions, dtype=np.uint8).reshape(self.n_workers, self.k_per_worker)
@@ -90,22 +73,14 @@ class WdbTurboVecEnv(VecEnv):
     def step_wait(self):
         def _do(idx):
             p = self.procs[idx]
-            p.stdin.write(b"\x04" + self._actions[idx].tobytes())
-            p.stdin.flush()
-            raw = _read_exact(p.stdout, self.k_per_worker * REC_BYTES)
-            return np.frombuffer(raw, dtype=STEP_DTYPE).copy()
-        chunks = list(self.pool.map(_do, range(self.n_workers)))
-        all_rec = np.concatenate(chunks, axis=0)
-        obs = all_rec["obs"].copy()
-        rews = all_rec["rew"].copy()
-        dones = all_rec["done"].astype(bool)
-        wins = all_rec["win"]
-        modes = all_rec["mode"]
-        opp_idxs = all_rec["opp_idx"]
+            p.stdin.write(b"\x04" + self._actions[idx].tobytes()); p.stdin.flush()
+            return np.frombuffer(_read_exact(p.stdout, self.k_per_worker * REC_BYTES), dtype=STEP_DTYPE).copy()
+        all_rec = np.concatenate(list(self.pool.map(_do, range(self.n_workers))), axis=0)
+        obs, rews, dones = all_rec["obs"].copy(), all_rec["rew"].copy(), all_rec["done"].astype(bool)
+        wins, modes, opp_idxs = all_rec["win"], all_rec["mode"], all_rec["opp_idx"]
         infos = [{} for _ in range(self.num_envs)]
         for i in np.flatnonzero(dones):
-            w_raw = int(wins[i])
-            oi = int(opp_idxs[i])
+            w_raw, oi = int(wins[i]), int(opp_idxs[i])
             infos[i] = {
                 "win": 1.0 if w_raw == 1 else (0.0 if w_raw == 0 else None),
                 "opp_mode": MODE_NAMES.get(int(modes[i]), "?"),
@@ -116,12 +91,9 @@ class WdbTurboVecEnv(VecEnv):
     def close(self):
         for p in getattr(self, "procs", []):
             if p.poll() is None:
-                try:
-                    p.stdin.write(b"\x05"); p.stdin.flush()
-                except Exception:
-                    p.kill()
-        if getattr(self, "pool", None):
-            self.pool.shutdown(wait=False)
+                try: p.stdin.write(b"\x05"); p.stdin.flush()
+                except Exception: p.kill()
+        if getattr(self, "pool", None): self.pool.shutdown(wait=False)
 
     def get_attr(self, attr_name, indices=None): return [None] * len(self._get_indices(indices))
     def set_attr(self, attr_name, value, indices=None): pass

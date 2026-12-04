@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { bonk, findBallIdx, PPM, WdbEngine } from '../sim/wdb_engine.mjs';
+import { WdbEngine } from '../sim/wdb_engine.mjs';
 import {
   ACTION_TABLE, OBS_SIZE, buildObs, mirrorBits,
   TEAM_RED, TEAM_BLUE, LEFT, RIGHT, UP, DOWN, HEAVY, GRAPPLE,
@@ -10,7 +10,7 @@ const K = Number(process.argv[2] || 16);
 const REC_BYTES = OBS_SIZE * 4 + 4 + 1 + 1 + 1 + 2 + 3; // 156 bytes
 const MAX_STEPS = 1200;
 
-const WIDTH = 730, HALF_W = 365, BALL_MAX_V = 600, BALL_R = 12.5, PLAYER_R = 12.0;
+const WIDTH = 730, HALF_W = 365, BALL_MAX_V = 600, BALL_R = 12.5;
 const FLOOR_Y = 475.0, CEIL_Y = 5.0, NET_Y0 = 324.5, NET_LEFT_X = 22.5, NET_RIGHT_X = 707.5;
 const GROUND_VMAX = 120.0, ACCEL_DV = 4.80, GRAV_FREE = 8.04, GRAV_UP = 3.24, BALL_GRAV = 120.0;
 
@@ -47,64 +47,20 @@ for (let ti = 0; ti < ALL_TAPES.length; ti++) {
   }
 }
 
-const BACKPLAY_STATES = [];
-function decodeInputs(b64) {
-  const buf = Buffer.from(b64, 'base64');
-  let off = 0;
-  const count = buf.readUInt16BE(off); off += 2;
-  const byTick = [];
-  for (let i = 0; i < count; i++) {
-    const slot = buf.readUInt16BE(off); off += 2;
-    const tick = buf.readUInt32BE(off); off += 4;
-    const f = buf.readUInt8(off); off += 1;
-    (byTick[tick] ||= [])[slot] = { left: !!(f&1), right: !!(f&2), up: !!(f&4), down: !!(f&8), action: !!(f&16), action2: !!(f&32) };
-  }
-  return byTick;
-}
-const replayDir = ['/kaggle/working/wdb-bot/reference/replays', '/content/wdb-bot/reference/replays', '../wdb-bot/reference/replays'].find((p) => fs.existsSync(p));
-if (replayDir) {
-  for (const file of fs.readdirSync(replayDir).filter((f) => f.endsWith('.json')).sort()) {
-    try {
-      const rp = JSON.parse(fs.readFileSync(path.join(replayDir, file), 'utf8'));
-      const byTick = decodeInputs(rp.inputs);
-      let s = rp.startingState;
-      const ballIdx = findBallIdx(s);
-      const held = [];
-      for (let t = 0; t < byTick.length && BACKPLAY_STATES.length < 320; t++) {
-        if (!s || !s.discs || s.fte === 0) break;
-        if (byTick[t]) for (const k in byTick[t]) held[k] = byTick[t][k];
-        const prevFte = s.fte;
-        if (s.ftu === -1 && prevFte === -1 && t > 25 && (t % 18 === 0)) {
-          const alive = s.discs.filter((d) => d && d.ds === 0 && (d.team === TEAM_RED || d.team === TEAM_BLUE));
-          const bb = ballIdx >= 0 ? s.physics?.bodies?.[ballIdx] : null;
-          if (alive.length === 2 && bb && Math.hypot(bb.lv[0] * PPM, bb.lv[1] * PPM) >= 90) {
-            BACKPLAY_STATES.push(structuredClone(s));
-          }
-        }
-        s = bonk.Physics.prototype.step.call(bonk.Physics, s, held, rp.adminInputs?.[t] || null, 30, rp.gameSettings, 1);
-        if (prevFte === -1 && s?.fte >= 0) break;
-      }
-    } catch {}
-  }
-}
-console.error(`[turbo_bridge] K=${K} | tapes=${ALL_TAPES.length} | openers=${KO_OPENERS.length} | backplay=${BACKPLAY_STATES.length}`);
-
 class JsOppPolicy {
   constructor(jsonPath) {
     const d = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
     this.actionTable = d.actionTable || ACTION_TABLE;
     this.inSize = d.obsSize || d.layers[0].in;
     this.layers = d.layers.map((l) => {
-      const wb = Buffer.from(l.w, 'base64');
-      const bb = Buffer.from(l.b, 'base64');
-      const w = new Float32Array(l.in * l.out);
-      const b = new Float32Array(l.out);
+      const wb = Buffer.from(l.w, 'base64'), bb = Buffer.from(l.b, 'base64');
+      const w = new Float32Array(l.in * l.out), b = new Float32Array(l.out);
       for (let i = 0; i < w.length; i++) w[i] = wb.readFloatLE(i * 4);
       for (let i = 0; i < b.length; i++) b[i] = bb.readFloatLE(i * 4);
       return { inSize: l.in, outSize: l.out, w, b };
     });
   }
-  actBits(obsFull) {
+  actBits(obsFull, temp = 0.65) {
     let x = this.inSize < obsFull.length ? obsFull.subarray(0, this.inSize) : obsFull;
     for (let li = 0; li < this.layers.length; li++) {
       const { inSize, outSize, w, b } = this.layers[li];
@@ -122,7 +78,7 @@ class JsOppPolicy {
     for (let i = 0; i < x.length; i++) if (x[i] > maxV) maxV = x[i];
     let sumExp = 0;
     const probs = new Float64Array(x.length);
-    for (let i = 0; i < x.length; i++) { probs[i] = Math.exp(x[i] - maxV); sumExp += probs[i]; }
+    for (let i = 0; i < x.length; i++) { probs[i] = Math.exp((x[i] - maxV) / temp); sumExp += probs[i]; }
     let r = Math.random() * sumExp;
     for (let i = 0; i < probs.length; i++) { r -= probs[i]; if (r <= 0) return this.actionTable[i] ?? 0; }
     return this.actionTable[0] ?? 0;
@@ -517,6 +473,33 @@ class JsRuleBoss {
   }
 }
 
+const BACKPLAY_STATES = [];
+{
+  const genEng = new WdbEngine();
+  const rb0 = new JsRuleBoss(true, true, 1);
+  const rb1 = new JsRuleBoss(true, true, 1);
+  const b1Path = path.resolve('models/selfplay_pool/boss_v1.json');
+  const boss1 = fs.existsSync(b1Path) ? new JsOppPolicy(b1Path) : null;
+  for (let gi = 0; gi < 45 && BACKPLAY_STATES.length < 140; gi++) {
+    genEng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], 5000 + gi, { skipCountdown: true });
+    rb0.reset(); rb1.reset();
+    const tape = (gi % 2 === 0 && SIM_TAPES.length) ? SIM_TAPES[gi % SIM_TAPES.length] : null;
+    for (let t = 0; t < 240; t++) {
+      const st = genEng.getState();
+      const b1 = tape && t < tape.canon.length ? tape.canon[t]
+        : (boss1 ? boss1.actBits(buildObs(st, 1, 0, false), 0.7) : rb1.act(st, 1, 0, t));
+      const b0 = rb0.act(st, 0, 1, t);
+      const res = genEng.step({ '0': b0, '1': b1 }, 1);
+      if (res.winner !== null) break;
+      const d0 = res.state.discs['0'], d1 = res.state.discs['1'], bb = res.state.ball;
+      if (t >= 35 && (t % 16 === 0) && d0?.alive && d1?.alive && Math.hypot(bb.xv, bb.yv) >= 100) {
+        BACKPLAY_STATES.push(structuredClone(genEng.state));
+      }
+    }
+  }
+}
+console.error(`[turbo_bridge] K=${K} | tapes=${ALL_TAPES.length} | openers=${KO_OPENERS.length} | native_backplay=${BACKPLAY_STATES.length}`);
+
 const MODE_IDLE = 0, MODE_EASY = 1, MODE_MED = 2, MODE_HARD = 3, MODE_TAPE = 4, MODE_SP = 5;
 const TIER_MIX = {
   0: [[MODE_IDLE, 1.0]],
@@ -525,7 +508,7 @@ const TIER_MIX = {
   3: [[MODE_HARD, 0.45], [MODE_TAPE, 0.25], [MODE_MED,  0.20], [MODE_EASY, 0.10]],
   4: [[MODE_SP,   0.70], [MODE_HARD, 0.15], [MODE_TAPE, 0.10], [MODE_MED,  0.05]],
 };
-const SHAPING_SCALE = { 0: 1.0, 1: 0.7, 2: 0.25, 3: 0.05, 4: 0.05 };
+const SHAPING_SCALE = { 0: 1.0, 1: 0.75, 2: 0.45, 3: 0.35, 4: 0.25 };
 
 let currentTier = 0;
 let poolList = [];
@@ -588,7 +571,7 @@ class SlotEnv {
     else if (chosen === MODE_MED) this.activeBoss = this.medBoss;
     else this.activeBoss = this.hardBoss;
 
-    const useBackplay = currentTier >= 2 && chosen !== MODE_TAPE && BACKPLAY_STATES.length && Math.random() < 0.30;
+    const useBackplay = currentTier >= 2 && chosen !== MODE_TAPE && BACKPLAY_STATES.length && Math.random() < 0.20;
     if (useBackplay) {
       const snap = BACKPLAY_STATES[Math.floor(Math.random() * BACKPLAY_STATES.length)];
       this.eng.reset([{ id: 0, team: TEAM_RED }, { id: 1, team: TEAM_BLUE }], seed, { initialState: structuredClone(snap) });
@@ -609,7 +592,7 @@ class SlotEnv {
     if (this.mode === MODE_IDLE) oppBits = 0;
     else if (this.mode === MODE_SP && this.oppPolicy) {
       const oppObs = buildObs(prev, this.oppId, this.selfId, !this.mirror);
-      const oppRaw = this.oppPolicy.actBits(oppObs);
+      const oppRaw = this.oppPolicy.actBits(oppObs, 0.65);
       oppBits = (!this.mirror) ? mirrorBits(oppRaw) : oppRaw;
     } else if (this.mode === MODE_TAPE && !this.tapeBroken && this.tape && (this.steps - 1) < this.tape.canon.length) {
       const tr = this.tape.canon[this.steps - 1];
@@ -632,25 +615,33 @@ class SlotEnv {
 
     let r = 0;
     const mePrev = prev.discs[String(this.selfId)] || {}, meCurr = curr.discs[String(this.selfId)] || {}, bCurr = curr.ball;
-    const canonVx = this.mirror ? -bCurr.xv : bCurr.xv, canonBx = this.mirror ? (WIDTH - bCurr.x) : bCurr.x;
-    const sc = SHAPING_SCALE[currentTier] ?? 0.05;
+    const canonVx = this.mirror ? -bCurr.xv : bCurr.xv;
+    const canonBx = this.mirror ? (WIDTH - bCurr.x) : bCurr.x;
+    const canonSx = this.mirror ? (WIDTH - (meCurr.x ?? 265)) : (meCurr.x ?? 265);
+    const sc = SHAPING_SCALE[currentTier] ?? 0.25;
 
-    if (!meCurr.alive && mePrev.alive) r -= 8.0;
-    if (winner === this.selfTeam) r += 10.0 + 2.0 * Math.max(0, 1 - this.steps / MAX_STEPS);
-    else if (winner === this.oppTeam && meCurr.alive) r -= 7.0;
+    if (!meCurr.alive && mePrev.alive) r -= 3.0;
+    if (winner === this.selfTeam) r += 6.0 + 1.5 * Math.max(0, 1 - this.steps / MAX_STEPS);
+    else if (winner === this.oppTeam && meCurr.alive) r -= 2.5;
 
-    if (meCurr.alive && sc > 0) {
+    if (meCurr.alive) {
+      const dist = Math.hypot(bCurr.x - meCurr.x, bCurr.y - meCurr.y);
+      const bspd = Math.hypot(bCurr.xv, bCurr.yv);
+
+      if ((mePrev.stamina ?? 1000) >= 500 && (meCurr.stamina ?? 1000) === 0) r -= 0.45;
+      if (!meCurr.holdingBall && (rawBits & GRAPPLE) && dist > 125) r -= 0.006;
+      if (canonSx < 95 && canonBx > 320 && canonBx < 420 && bspd < 80) r -= 0.005;
+
       if (meCurr.holdingBall) {
-        if (!mePrev.holdingBall) r += sc * (canonVx >= -100 ? 0.12 : 0.04);
-        r += sc * 0.02 * Math.max(0, canonVx / BALL_MAX_V);
-      } else if (mePrev.holdingBall && canonVx > 200) {
-        r += sc * 0.35 * Math.min(1.5, canonVx / BALL_MAX_V);
+        if (!mePrev.holdingBall) r += sc * (canonVx >= -100 ? 0.14 : 0.04);
+        r += sc * 0.03 * Math.max(0, canonVx / BALL_MAX_V);
+      } else if (mePrev.holdingBall && canonVx > 190) {
+        r += sc * 0.40 * Math.min(1.5, canonVx / BALL_MAX_V);
       } else if (canonBx <= HALF_W + 30) {
         const dPrev = Math.hypot(prev.ball.x - (mePrev.x ?? meCurr.x), prev.ball.y - (mePrev.y ?? meCurr.y));
-        const dCurr = Math.hypot(bCurr.x - meCurr.x, bCurr.y - meCurr.y);
-        if (dCurr > 70 && Math.hypot(bCurr.xv, bCurr.yv) < 480) r += sc * 0.004 * Math.max(-3, Math.min(3, dPrev - dCurr));
+        if (dist > 65 && bspd < 480) r += sc * 0.005 * Math.max(-3, Math.min(3, dPrev - dist));
       }
-      if (canonBx > HALF_W) r += sc * 0.006 * Math.max(0, canonVx / BALL_MAX_V);
+      if (canonBx > HALF_W) r += sc * 0.007 * Math.max(0, canonVx / BALL_MAX_V);
     }
 
     const done = winner !== null || this.steps >= MAX_STEPS;
