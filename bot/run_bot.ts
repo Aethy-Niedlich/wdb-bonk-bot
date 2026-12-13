@@ -145,10 +145,11 @@ async function main() {
     driftSum: number;
     driftN: number;
     onTick: (() => void) | null;
+    onRoundReset: (() => void) | null;
   } = {
     lastPkt: null, lastAt: 0, lastStamAt: 0, lastInferAt: 0,
     blueStam: 1000, redStam: 1000, blueMinMass: Infinity, redMinMass: Infinity,
-    prevBallAtSpawn: false, ticks: 0, driftSum: 0, driftN: 0, onTick: null,
+    prevBallAtSpawn: false, ticks: 0, driftSum: 0, driftN: 0, onTick: null, onRoundReset: null,
   };
 
   if (RELAY_PORT > 0) {
@@ -161,10 +162,12 @@ async function main() {
       const blue = pkt.discs.find((d) => d[0] < 365) ?? null;
       const red = pkt.discs.find((d) => d[0] > 365) ?? null;
 
-      if (gapMs > 450 || (nearCenter && !relay.prevBallAtSpawn && (!blue || Math.hypot(blue[2], blue[3]) < 1.5) && (!red || Math.hypot(red[2], red[3]) < 1.5))) {
+      const freshKickoff = nearCenter && !relay.prevBallAtSpawn && (!blue || Math.hypot(blue[2], blue[3]) < 1.5) && (!red || Math.hypot(red[2], red[3]) < 1.5);
+      if (gapMs > 450 || freshKickoff) {
         relay.blueStam = 1000;
         relay.redStam = 1000;
         relay.lastStamAt = now;
+        if (freshKickoff && relay.onRoundReset) relay.onRoundReset();
       }
       relay.prevBallAtSpawn = nearCenter;
 
@@ -200,7 +203,7 @@ async function main() {
 
   const applyRelay = (simState: WdbState, meId: number, oppId: number, meTeam: number): { state: WdbState; live: boolean } => {
     const pkt = relay.lastPkt;
-    if (!pkt || Date.now() - relay.lastAt > 250) return { state: simState, live: false };
+    if (!pkt || Date.now() - relay.lastAt > 450) return { state: simState, live: false };
     const [bx, by, bvx, bvy] = pkt.ball;
     const blue = pkt.discs.find((d) => d[0] < 365) ?? null;
     const red = pkt.discs.find((d) => d[0] > 365) ?? null;
@@ -273,6 +276,7 @@ async function main() {
     if (active && reason) console.log('[bot] match stopped:', reason);
     active = false;
     relay.onTick = null;
+    relay.onRoundReset = null;
     if (loop) { clearInterval(loop); loop = null; }
     if (lastSentBits !== 0) { room.sendInput(0); lastSentBits = 0; }
   };
@@ -395,6 +399,16 @@ async function main() {
     relay.blueStam = 1000; relay.redStam = 1000; relay.prevBallAtSpawn = false;
     relay.ticks = 0; relay.driftSum = 0; relay.driftN = 0;
     history = new Map([[0, { rawState: engine.getRawState(), held: {}, ftu: initState.ftu }]]);
+    let obsCtx = { zb: 0 };
+    relay.onRoundReset = () => {
+      if (!active) return;
+      const rs = engine.reset(lineup, 0, { gs: pkt?.gs as Record<string, unknown>, skipCountdown: false });
+      startedAtMs = Date.now(); obsCtx = { zb: 0 };
+      simFrame = 0; lastDecisionFrame = -999; lastSentBits = 0; prevFtu = rs.ftu;
+      heldActions = {}; inputLog = new Map(); seenInputs = new Map(); rolledBackState = null;
+      latestSimState = rs; relay.driftSum = 0; relay.driftN = 0;
+      history = new Map([[0, { rawState: engine.getRawState(), held: {}, ftu: rs.ftu }]]);
+    };
     active = true;
 
     const decide = (simSt: WdbState): { state: WdbState; live: boolean } => {
@@ -402,9 +416,10 @@ async function main() {
       const useState = ov.state;
       const d = useState.discs[String(me.id)];
       let bits = 0;
-      if (d && d.alive && (useState.ftu ?? 0) < 0) {
+      const pauseStale = RELAY_PORT > 0 && relay.lastAt > 0 && (Date.now() - relay.lastAt > 1200);
+      if (!pauseStale && d && d.alive && (useState.ftu ?? 0) < 0) {
         const mirror = me.team === TEAM_RED;
-        const obs = buildObs(useState, me.id, opp.id, mirror, lastSentBits);
+        const obs = buildObs(useState, me.id, opp.id, mirror, lastSentBits, obsCtx);
         const rawBits = ACTION_TABLE[policy.act(obs)] ?? 0;
         bits = mirror ? mirrorBits(rawBits) : rawBits;
       }

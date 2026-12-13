@@ -1,0 +1,41 @@
+{
+  "pool_hash": "85ca7abef6e53c0b",
+  "bosses": [
+    {
+      "file": "boss_v1.json",
+      "label": "6.41M_Champ",
+      "obsSize": 30,
+      "actions": 27,
+      "canEmitMask48": false,
+      "steps": 3194880,
+      "sha256_16": "9f66266be647c7cd"
+    },
+    {
+      "file": "boss_v2_run4.json",
+      "label": "Run4_12M",
+      "obsSize": 36,
+      "actions": 36,
+      "canEmitMask48": true,
+      "steps": 12042240,
+      "sha256_16": "2e671361ff5972c8"
+    },
+    {
+      "file": "boss_v3_run5.json",
+      "label": "Run5_10M",
+      "obsSize": 44,
+      "actions": 36,
+      "canEmitMask48": true,
+      "steps": 10108928,
+      "sha256_16": "a438fe6a4faba92c"
+    },
+    {
+      "file": "boss_v4_run8.json",
+      "label": "Run8_11M",
+      "obsSize": 44,
+      "actions": 36,
+      "canEmitMask48": true,
+      "steps": 11075584,
+      "sha256_16": "95f5bea1e8eb0746"
+    }
+  ]
+}

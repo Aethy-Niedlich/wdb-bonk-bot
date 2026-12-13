@@ -1,0 +1,33 @@
+{
+  "pool_hash": "7b90a9a14e03f691",
+  "note": "Run #13 selfplay_pool identical to Run #12; all sp_*/anchor_* exported 44/36 with mask 48",
+  "bosses": [
+    {
+      "file": "boss_v1.json",
+      "label": "6.41M_Champ",
+      "obsSize": 30,
+      "actions": 27,
+      "canEmitMask48": false,
+      "steps": 3194880,
+      "sha256_16": "9f66266be647c7cd"
+    },
+    {
+      "file": "boss_v2_run4.json",
+      "label": "Run4_12M",
+      "obsSize": 36,
+      "actions": 36,
+      "canEmitMask48": true,
+      "steps": 12042240,
+      "sha256_16": "2e671361ff5972c8"
+    },
+    {
+      "file": "boss_v4_run8.json",
+      "label": "Run8_11M",
+      "obsSize": 44,
+      "actions": 36,
+      "canEmitMask48": true,
+      "steps": 11075584,
+      "sha256_16": "95f5bea1e8eb0746"
+    }
+  ]
+}

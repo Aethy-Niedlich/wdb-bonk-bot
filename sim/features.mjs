@@ -63,7 +63,7 @@ function ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv) {
   return [Math.max(-1, Math.min(3, minGap / 100)), netThreat];
 }
 
-export function buildObs(state, selfId, oppId, mirror, lastSentBits = 0) {
+export function buildObs(state, selfId, oppId, mirror, lastSentBits = 0, ctx = null) {
   const b = state.ball, d = state.discs[String(selfId)], o = oppId != null ? state.discs[String(oppId)] : null;
   const cx = (x) => (mirror ? WIDTH - x : x), cvx = (xv) => (mirror ? -xv : xv);
   const sx = cx(d?.x ?? 265), sy = d?.y ?? FLOOR_Y - 12, sxv = cvx(d?.xv ?? 0), syv = d?.yv ?? 0;
@@ -73,6 +73,12 @@ export function buildObs(state, selfId, oppId, mirror, lastSentBits = 0) {
   const [hazGap, netThreat] = ballHazard(sx, sy, sxv, syv, bx, by, bxv, byv);
   const sr = d?.alive && Array.isArray(d?.rope) ? d.rope : null;
   const orp = o?.alive && Array.isArray(o?.rope) ? o.rope : null;
+
+  let zb = ctx ? (ctx.zb ?? 0) : 0;
+  if (bx < HALF_W - 2) zb = 1;
+  else if (bx > HALF_W + 2) zb = 0;
+  if (ctx) ctx.zb = zb;
+
   const vals = [
     (sx - HALF_W) / HALF_W, (sy - HALF_H) / HALF_H, sxv / PLAYER_MAX_V, syv / PLAYER_MAX_V,
     (d?.grappleMs ?? 5000) / 5000, (d?.stamina ?? 1000) / 1000,
@@ -83,7 +89,7 @@ export function buildObs(state, selfId, oppId, mirror, lastSentBits = 0) {
     (ox - HALF_W) / HALF_W, (oy - HALF_H) / HALF_H, oxv / PLAYER_MAX_V, oyv / PLAYER_MAX_V,
     o?.holdingBall ? 1 : 0, o?.alive ?? false ? 1 : 0,
     (RIGHT_WALL_X - bx) / WIDTH, (GOAL_Y - by) / HEIGHT, (bx - LEFT_WALL_X) / WIDTH, (GOAL_Y - by) / HEIGHT,
-    bx < HALF_W ? 1 : 0, Math.min(Math.max(state.ftu ?? 0, 0), 90) / 90,
+    zb, Math.min(Math.max(state.ftu ?? 0, 0), 90) / 90,
     ostam / 1000, ostam < 500 ? 1 : 0, o?.heavy ? 1 : 0, o?.onFloor ?? true ? 1 : 0, hazGap, netThreat,
     sr ? 1 : 0, sr ? (cx(sr[0]) - sx) / 120 : 0, sr ? (sr[1] - sy) / 120 : 0,
     orp ? 1 : 0, orp ? (cx(orp[0]) - ox) / 120 : 0, orp ? (orp[1] - oy) / 120 : 0,

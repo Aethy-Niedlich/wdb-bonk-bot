@@ -49,5 +49,4 @@ export declare function buildObs(
   selfId: number,
   oppId: number | null,
   mirror: boolean,
-  lastSentBits?: number,
-): Float32Array;
+  lastSentBits?: number, ctx?: { zb?: number } | null): Float32Array;

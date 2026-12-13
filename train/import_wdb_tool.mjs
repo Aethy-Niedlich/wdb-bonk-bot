@@ -21,8 +21,8 @@ const CODE_TO_BIT = {
 const obsList = [];
 const actList = [];
 
-function pushSample(ws, slot, oppId, mirror, bits) {
-  obsList.push(buildObs(ws, slot, oppId, mirror));
+function pushSample(ws, slot, oppId, mirror, bits, ctx = null) {
+  obsList.push(buildObs(ws, slot, oppId, mirror, 0, ctx));
   const canonBits = mirror ? mirrorBits(bits) : bits;
   actList.push(bitsToActionIndex(canonBits));
 }
@@ -90,6 +90,7 @@ function parseToolLog(filePath) {
   let ki = 0;
   let a1a = 1000;
   let wasMissing = true;
+  let obsCtx = { zb: 0 };
   let myTeam = TEAM_BLUE;
   let added = 0;
 
@@ -110,6 +111,7 @@ function parseToolLog(filePath) {
     if (!me || !ball) { wasMissing = true; continue; }
 
     if (wasMissing) {
+      obsCtx = { zb: 0 };
       a1a = 1000;
       myTeam = (me[7] === TEAM_RED || me[7] === TEAM_BLUE) ? me[7] : (me[1] < 30.417 ? TEAM_BLUE : TEAM_RED);
       wasMissing = false;
@@ -156,7 +158,7 @@ function parseToolLog(filePath) {
     pushSample({
       ball: { x: ball[1] * PPM, y: ball[2] * PPM, xv: ball[3] * PPM, yv: ball[4] * PPM },
       discs, ftu: 0,
-    }, meId, oppId, myTeam === TEAM_RED, bits);
+    }, meId, oppId, myTeam === TEAM_RED, bits, obsCtx);
     added++;
   }
   console.log(`Tool log ${path.basename(filePath)}: me=id${meId}, added ${added} frames`);
